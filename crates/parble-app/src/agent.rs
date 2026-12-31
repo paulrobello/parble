@@ -1126,6 +1126,20 @@ fn on_shot(
     rt.shot = ShotState::Done { lit, colors, ok };
 }
 
+/// Whether the agent run exits now: at `--exit-after` (waiting up to [`SHOT_GRACE_S`] more for a
+/// capture in flight), or, for a tick-timed screenshot, as soon as the capture is written or has
+/// failed, with or without `--exit-after`.
+fn exit_due(t: f64, exit_after: Option<f64>, tick_shot: bool, shot: &ShotState) -> bool {
+    if tick_shot && matches!(shot, ShotState::Done { .. } | ShotState::Failed { .. }) {
+        return true;
+    }
+    let Some(after) = exit_after else {
+        return false;
+    };
+    let waiting = matches!(shot, ShotState::Pending | ShotState::Capturing);
+    t >= after && !(waiting && t < after + SHOT_GRACE_S)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn auto_exit(
     time: Res<Time<Real>>,
@@ -1144,18 +1158,8 @@ fn auto_exit(
     mut rt: ResMut<AgentRuntime>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let Some(after) = opts.exit_after else {
-        return;
-    };
     let t = time.elapsed_secs_f64();
-    // A tick-timed screenshot exits as soon as it is written.
-    let shot_settled = opts.screenshot_tick.is_some()
-        && matches!(rt.shot, ShotState::Done { .. } | ShotState::Failed { .. });
-    if rt.exiting || (t < after && !shot_settled) {
-        return;
-    }
-    let waiting = matches!(rt.shot, ShotState::Pending | ShotState::Capturing);
-    if waiting && t < after + SHOT_GRACE_S {
+    if rt.exiting || !exit_due(t, opts.exit_after, opts.screenshot_tick.is_some(), &rt.shot) {
         return;
     }
     let code = match &rt.shot {
@@ -1245,6 +1249,41 @@ mod tests {
 
     fn args(s: &str) -> Result<AgentOpts, String> {
         AgentOpts::from_args(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn a_tick_screenshot_exits_once_written_without_exit_after() {
+        let done = ShotState::Done {
+            lit: 0.5,
+            colors: 64,
+            ok: true,
+        };
+        let failed = ShotState::Failed { error: "x".into() };
+        assert!(exit_due(1.0, None, true, &done));
+        assert!(exit_due(1.0, None, true, &failed));
+        assert!(!exit_due(99.0, None, true, &ShotState::Capturing));
+        assert!(
+            !exit_due(99.0, None, false, &done),
+            "no tick shot, no --exit-after: run on"
+        );
+        assert!(
+            exit_due(1.0, Some(60.0), true, &done),
+            "written before --exit-after"
+        );
+        assert!(!exit_due(1.0, Some(4.0), false, &ShotState::None));
+        assert!(exit_due(4.0, Some(4.0), false, &ShotState::None));
+        assert!(!exit_due(
+            4.0 + SHOT_GRACE_S - 0.1,
+            Some(4.0),
+            false,
+            &ShotState::Capturing
+        ));
+        assert!(exit_due(
+            4.0 + SHOT_GRACE_S,
+            Some(4.0),
+            false,
+            &ShotState::Capturing
+        ));
     }
 
     #[test]
