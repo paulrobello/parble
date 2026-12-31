@@ -71,9 +71,11 @@ test("a 40-marble run plays with no audio errors and a bounded voice count", asy
   });
   await page.waitForFunction(() => window.__parble?.track === "Audio stress", null, { timeout: 15_000 });
 
+  // At least 12 s. The sim falls behind real time on a contended GPU, so wait for the last marble too.
   const samples = [];
-  const end = Date.now() + 12_000;
-  while (Date.now() < end) {
+  const start = Date.now();
+  const released = () => samples.some((x) => x.marbles >= MARBLES);
+  while (Date.now() - start < 12_000 || (!released() && Date.now() - start < 40_000)) {
     samples.push(
       await page.evaluate(() => {
         const s = window.__parbleAudio.stats();
@@ -211,9 +213,11 @@ test("the stress track with 10 marbles never clips and never starves the followe
   await unlock(page, "&scenario=stress2000");
   const started = await page.evaluate(() => window.__parbleAudio.meter());
   expect(started.running).toBe(true);
+  // The sim falls behind real time on a contended GPU, so wait for the restart too.
   const samples = [];
-  const end = Date.now() + STRESS_S * 1000;
-  while (Date.now() < end) {
+  const start = Date.now();
+  const restarted = () => samples.some((x) => x.resets > 0);
+  while (Date.now() - start < STRESS_S * 1000 || (!restarted() && Date.now() - start < 90_000)) {
     samples.push(
       await page.evaluate(() => {
         const s = window.__parbleAudio.stats();
@@ -222,6 +226,7 @@ test("the stress track with 10 marbles never clips and never starves the followe
           followed: window.__parble.camera?.director?.followed ?? null,
           rolls: s.rollVoices,
           voices: s.activeVoices,
+          resets: s.resets,
           music: s.music.state ?? null,
         };
       }),

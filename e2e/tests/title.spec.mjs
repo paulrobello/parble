@@ -13,7 +13,11 @@ function watchErrors(page) {
   const errors = [];
   page.on("console", (m) => { if (m.type() === "error" || BAD_TEXT(m.text())) errors.push(m.text()); });
   page.on("pageerror", (e) => errors.push(String(e)));
-  page.on("requestfailed", (r) => errors.push(`request failed: ${r.url()}`));
+  // A navigation cancels the page's background audio downloads: those end as ERR_ABORTED, not as failures.
+  page.on("requestfailed", (r) => {
+    const why = r.failure()?.errorText;
+    if (why !== "net::ERR_ABORTED") errors.push(`request failed: ${r.url()} (${why})`);
+  });
   return errors;
 }
 
