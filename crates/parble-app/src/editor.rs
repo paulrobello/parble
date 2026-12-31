@@ -44,6 +44,7 @@ use parble_render::{
         },
         parts::PartFrame,
     },
+    zone_overlay::ZoneOverlay,
 };
 use parble_sim::marble::{MarbleKind, MarbleSize as SimMarbleSize};
 use parble_sim::mechanism::MechanismRegistry;
@@ -2590,9 +2591,27 @@ impl Plugin for EditorPlugin {
                     update_hover,
                     rebuild_colliders,
                     orbit_pivot,
+                    publish_camera_track,
                 )
                     .chain(),
             );
+    }
+}
+
+/// Keeps the director's zones and obstacles on the edited track while something reads them: the
+/// follow camera or the zone overlay. Plain editing pays nothing.
+fn publish_camera_track(
+    st: Res<EditState>,
+    diag: Res<EditorDiag>,
+    mode: Res<CameraMode>,
+    overlay: Option<Res<ZoneOverlay>>,
+    mut camera: crate::zones::CameraTrack,
+    mut seen: Local<Option<u64>>,
+) {
+    let read = *mode == CameraMode::Director || overlay.is_some_and(|o| o.0);
+    if read && *seen != Some(diag.edits) {
+        *seen = Some(diag.edits);
+        camera.set(Some(st.editor.track()));
     }
 }
 
@@ -4142,6 +4161,7 @@ mod tests {
             runs: 0,
             last_run_hash: None,
             restarts: 0,
+            epoch: 0,
             hold: false,
         };
         let (mut edits, mut diag, mut editor_cam) = Default::default();
@@ -4250,6 +4270,7 @@ mod tests {
                     runs: 0,
                     last_run_hash: None,
                     restarts: 0,
+                    epoch: 0,
                     hold: false,
                 },
                 edits,
@@ -4273,6 +4294,34 @@ mod tests {
                 mode: &mut self.mode,
             }
         }
+    }
+
+    /// The follow camera looks past the track as edited, not the file it was loaded from: its
+    /// solids track every edit while it films, and orbiting leaves them alone.
+    #[test]
+    fn the_follow_camera_gets_the_edited_track() {
+        use bevy::ecs::system::RunSystemOnce;
+        use parble_render::camera::{CameraObstacles, CameraZones};
+        let mut rig = Rig::new();
+        let mut st = EditState::new();
+        let place = r#"{"op":"place","piece":"blk_pillar","cell":[2,0,3]}"#;
+        act(&mut st, &mut rig.ctx(), place).unwrap();
+        let mut world = World::new();
+        world.insert_resource(st);
+        world.insert_resource(rig.diag);
+        world.insert_resource(CameraMode::Orbit);
+        world.init_resource::<CameraZones>();
+        world.init_resource::<CameraObstacles>();
+        let solids = |w: &World| w.resource::<CameraObstacles>().solids.len();
+        world.run_system_once(publish_camera_track).unwrap();
+        assert_eq!(
+            solids(&world),
+            0,
+            "nothing reads them under the orbit camera"
+        );
+        world.insert_resource(CameraMode::Director);
+        world.run_system_once(publish_camera_track).unwrap();
+        assert_eq!(solids(&world), 1);
     }
 
     #[test]

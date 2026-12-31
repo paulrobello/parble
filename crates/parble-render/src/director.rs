@@ -7,15 +7,13 @@
 //! A [`Rule`] is a camera rule evaluated every frame into a [`Pose`] (eye, unit forward, vertical
 //! field of view, DoF focus distance):
 //!
-//! - [`Rule::Follow`]: the low tracking shot. It frames the marble's *action window*
-//!   ([`action_window`]): its path over the last [`FOLLOW_TRAIL_S`], its look-ahead along its
-//!   velocity for [`FOLLOW_LEAD_S`], and any point of interest (a mechanism) near that path. The
-//!   look point and the DoF focus sit on the window's centre, ahead of the marble, and the camera
-//!   pulls back from its closest (`back`, `up`) to fit the whole window. Its bearing follows the
-//!   window's chord (oldest trail point to the end of the look-ahead), so it starts to turn before
-//!   a corner and averages out a switchback, and the yaw is rate- and acceleration-limited
-//!   ([`FOLLOW_MAX_YAW_RATE`], [`FOLLOW_MAX_YAW_ACCEL`]): a corner never whips it round.
-//!   Critically damped springs smooth the eye and the look point.
+//! - [`Rule::Follow`]: the tracking shot, one steady rig. The look point rides on the marble, a
+//!   little ahead of it, on a critically damped spring, and the eye hangs off the look point at a
+//!   set elevation and distance (a little farther from a fast marble), so tracking only slides the
+//!   camera. Its bearing is lazy ([`Shot::plan_view`]): it stays put until the marble travels more
+//!   than [`FOLLOW_SLACK`] off the way it looks, or solid track keeps hiding the marble, and then
+//!   turns no farther than it must. The turn is rate- and acceleration-limited
+//!   ([`FOLLOW_MAX_YAW_RATE`], [`FOLLOW_MAX_YAW_ACCEL`]).
 //! - [`Rule::Frame`]: pull back and fit a [`Target`] (the marble, a point, or a vertical axis
 //!   segment) together with the marble, at a set elevation and either a set bearing or the bearing
 //!   the camera had when the shot began. An axis stays centred in frame; the distance follows the
@@ -56,15 +54,14 @@ use serde::Serialize;
 /// Default vertical field of view (degrees).
 pub const FOV_DEG: f32 = 35.0;
 
-/// Follow shot defaults (metres): the closest the camera comes (`back` behind and `up` above the
-/// action window's centre, which also sets the view's elevation), and the shortest look-ahead.
-pub const FOLLOW_BACK_M: f32 = 0.14;
-pub const FOLLOW_UP_M: f32 = 0.07;
-pub const FOLLOW_AHEAD_M: f32 = 0.05;
-/// Spring smoothing times (seconds) of the follow eye and look point. The spring targets lead by
-/// `velocity × smoothing time`, which cancels the steady lag at constant speed, so the springs
-/// only damp changes (the ramp foot, wall rebounds, the window growing and shrinking).
-pub const FOLLOW_EYE_SMOOTH_S: f32 = 0.30;
+/// Follow shot defaults (metres): `back` behind and `up` above the marble at rest, which also sets
+/// the view's elevation, and the farthest the look point leads the marble.
+pub const FOLLOW_BACK_M: f32 = 0.30;
+pub const FOLLOW_UP_M: f32 = 0.27;
+pub const FOLLOW_AHEAD_M: f32 = 0.06;
+/// Smoothing time (seconds) of the follow shot's look point. The eye hangs off the look point at
+/// the view's bearing, elevation and distance, so tracking the marble only slides the camera: the
+/// view turns when the bearing or the elevation does, never because two springs disagree.
 pub const FOLLOW_LOOK_SMOOTH_S: f32 = 0.30;
 /// Smoothing of a framing shot's look point and distance (seconds).
 pub const FRAME_SMOOTH_S: f32 = 0.35;
@@ -73,97 +70,73 @@ pub const FRAME_MAX_PULL_M_S: f32 = 1.0;
 /// A framing shot fits where the marble will be this far ahead (seconds) as well as where it is,
 /// so it pulls back before a marble rolling away reaches the frame's edge rather than after.
 pub const FRAME_LEAD_S: f32 = 0.25;
-/// The follow shot's action window: the marble's path over the last [`FOLLOW_TRAIL_S`], and its
-/// look-ahead along its velocity for [`FOLLOW_LEAD_S`] (at least the rule's `ahead`).
-pub const FOLLOW_TRAIL_S: f32 = 0.25;
-pub const FOLLOW_LEAD_S: f32 = 0.5;
-/// Points of interest within this distance of the window's path join it (metres).
-pub const FOLLOW_INTEREST_M: f32 = 0.06;
+/// Time constant of the velocity the look point leads by (seconds), so a knock on a wall or a drop
+/// does not jerk it, and how far ahead along that velocity it looks (seconds).
+pub const FOLLOW_VEL_SMOOTH_S: f32 = 0.25;
+pub const FOLLOW_LEAD_S: f32 = 0.15;
+/// The travel direction is the marble's displacement over this long (seconds), held while it covers
+/// less than [`FOLLOW_MIN_TRAVEL_M`] on the ground (a marble rattling in a cup or at a joint).
+pub const FOLLOW_TRAVEL_S: f32 = 1.2;
+pub const FOLLOW_MIN_TRAVEL_M: f32 = 0.06;
+/// The follow view stays put while the marble travels within this angle of the way it looks
+/// (radians): a side view is as good as one from behind, and following every curve is what makes
+/// a camera spin.
+pub const FOLLOW_SLACK: f32 = 2.1;
+/// What a view costs per radian it turns from the current one, and when solid track hides the
+/// whole of the marble's next moments from it. Hiding is cheap on purpose: on nine measured tracks
+/// weights from 0 to 1.2 all left the marble in sight 66 to 73% of the time, because the next
+/// piece hides it again wherever the camera goes, and the higher ones only turned the camera more.
+const FOLLOW_TURN_COST: f32 = 0.35;
+/// What a view costs per radian past [`FOLLOW_SLACK`]: enough that a marble running at the lens
+/// turns the camera.
+const FOLLOW_OFF_COST: f32 = 1.3;
+const FOLLOW_HIDDEN_COST: f32 = 0.8;
+/// A new view must beat the one in play by this cost ([`Shot::plan_view`]) for this long (seconds),
+/// so a curve on the way to another curve or a post sweeping past never turns the camera.
+pub const FOLLOW_REPLAN_COST: f32 = 0.7;
+pub const FOLLOW_REPLAN_S: f32 = 0.6;
+/// How much farther the follow shot stands from a fast marble ([`FOLLOW_FAST_M_S`]) than from one
+/// at rest, and the time constant of the speed that sets it (seconds).
+pub const FOLLOW_FAST_PULL: f32 = 0.5;
+pub const FOLLOW_FAST_M_S: f32 = 0.7;
+pub const FOLLOW_SPEED_SMOOTH_S: f32 = 1.5;
 /// The follow camera's yaw: it turns towards the window's heading with this response time, never
 /// faster than [`FOLLOW_MAX_YAW_RATE`] (rad/s) and never changing that rate faster than
 /// [`FOLLOW_MAX_YAW_ACCEL`] (rad/s²).
 pub const FOLLOW_YAW_RESPONSE_S: f32 = 0.7;
 pub const FOLLOW_MAX_YAW_RATE: f32 = 0.85;
 pub const FOLLOW_MAX_YAW_ACCEL: f32 = 2.5;
-/// Farthest the follow shot pulls back while the marble is out of sight in a hidden path, to hold
-/// the marble's way in and its exit together (metres).
-pub const FOLLOW_HIDDEN_MAX_M: f32 = 1.4;
-/// A view whose forward has a y below minus this counts as top-down.
-pub const FOLLOW_TOP_DOWN_Y: f32 = 0.8;
+/// A view whose forward has a y below minus this counts as top-down. Steeper than any rise
+/// ([`FOLLOW_MAX_ELEVATION`]), so only a set shot from overhead does.
+pub const FOLLOW_TOP_DOWN_Y: f32 = 0.95;
 /// Steepest the follow view looks down when it rises to see past solid track (radians).
 pub const FOLLOW_MAX_ELEVATION: f32 = std::f32::consts::FRAC_PI_3;
-/// The clear-view moves the follow shot tries, cheapest first: (extra elevation, extra bearing),
-/// radians. The first with a clear line of sight to the marble and its look-ahead wins. Swings
-/// come before rises, and no view looks down more steeply than [`FOLLOW_MAX_ELEVATION`] (60°).
-pub const CLEAR_VIEWS: [(f32, f32); 20] = [
-    (0.0, 0.0),
-    (0.0, 0.5),
-    (0.0, -0.5),
-    (0.2, 0.0),
-    (0.2, 0.5),
-    (0.2, -0.5),
-    (0.0, 1.0),
-    (0.0, -1.0),
-    (0.4, 0.0),
-    (0.2, 1.0),
-    (0.2, -1.0),
-    (0.0, 1.5),
-    (0.0, -1.5),
-    (0.4, 0.5),
-    (0.4, -0.5),
-    (0.4, 1.0),
-    (0.4, -1.0),
-    (0.6, 0.0),
-    (0.6, 1.0),
-    (0.6, -1.0),
+/// The rises and bearing changes the follow shot weighs when it looks for a view (radians). It never
+/// looks from lower than its own elevation: that fills the frame with the dark room past the rug.
+const FOLLOW_RISES: [f32; 3] = [0.0, 0.16, 0.31];
+const FOLLOW_TURNS: [f32; 15] = [
+    0.0, 0.35, -0.35, 0.7, -0.7, 1.05, -1.05, 1.4, -1.4, 1.75, -1.75, 2.3, -2.3, 2.8, -2.8,
 ];
-/// The clear-view moves of a framing shot that takes its bearing from the camera, cheapest first
-/// as in [`CLEAR_VIEWS`]. A framing shot shows its target from above: a swing of a radian or more
-/// rises with it, so the view round on the far side still looks down over the track rather than
-/// across it side-on, and those low far swings come last.
-pub const FRAME_VIEWS: [(f32, f32); 20] = [
-    (0.0, 0.0),
-    (0.0, 0.5),
-    (0.0, -0.5),
-    (0.2, 0.0),
-    (0.2, 0.5),
-    (0.2, -0.5),
-    (0.4, 0.0),
-    (0.4, 1.0),
-    (0.4, -1.0),
-    (0.4, 1.5),
-    (0.4, -1.5),
-    (0.4, 0.5),
-    (0.4, -0.5),
-    (0.6, 0.0),
-    (0.6, 1.0),
-    (0.6, -1.0),
-    (0.0, 1.0),
-    (0.0, -1.0),
-    (0.0, 1.5),
-    (0.0, -1.5),
-];
-/// The clear-view moves of a framing shot with a set bearing: it keeps its bearing and only rises.
-pub const FRAME_LIFTS: [(f32, f32); 5] =
-    [(0.0, 0.0), (0.2, 0.0), (0.4, 0.0), (0.6, 0.0), (0.8, 0.0)];
-/// The follow shot returns to its plain view once that has been clear this long (seconds).
+/// The rises a framing shot or a blend tries to see past solid track, lowest first (radians). It
+/// keeps its bearing.
+pub const FRAME_LIFTS: [f32; 5] = [0.0, 0.2, 0.4, 0.6, 0.8];
+/// A framing shot or a blend returns to its plain view once that has been clear this long
+/// (seconds).
 pub const CLEAR_RELEASE_S: f32 = 0.5;
-/// A camera whose bearing is this far off the shot's own (radians) counts as swung to that side.
-pub const CLEAR_SWUNG: f32 = 0.05;
+/// How loosely a framing shot fits the marble itself, whatever its target's margin: a marble
+/// rolling away from a loosely framed target must not zoom the view out by that margin too.
+pub const FRAME_MARBLE_MARGIN: f32 = 1.25;
+/// A framing shot pulls back no farther than this to keep the marble in view (metres); its target
+/// may need more. Past it the marble leaves the frame and the shot's hold ends.
+pub const FRAME_MARBLE_MAX_M: f32 = 1.0;
 /// Acceleration limit of the rise a blend takes when its mixed view looks through solid track
 /// (rad/s²). A blend lasts about a second, so the rise must reach its pace sooner than the follow
 /// yaw's; its rate keeps the follow limit.
 pub const BLEND_RISE_ACCEL: f32 = 6.0;
-/// Below this chord the heading holds (the marble is nearly still).
-const FOLLOW_MIN_CHORD_M: f32 = 0.02;
-/// Farthest the follow shot pulls back to fit its window (metres), and how loose the fit is.
-pub const FOLLOW_MAX_M: f32 = 0.9;
-pub const FOLLOW_FIT_MARGIN: f32 = 1.15;
-
 /// Blend time of a scripted cue change (seconds).
 pub const CUE_BLEND_S: f32 = 0.8;
 /// Blend time when the followed marble changes or a run restarts (seconds).
-pub const RETARGET_BLEND_S: f32 = 2.5;
+pub const RETARGET_BLEND_S: f32 = 2.0;
 /// A piece hint (a zone at [`HINT_PRIORITY`] or below) only takes the shot this long after the
 /// last shot change, so hints along a busy run never chain cut into cut.
 pub const MIN_SHOT_S: f32 = 2.0;
@@ -353,51 +326,21 @@ fn mix_dir_turning(a: Vec3, b: Vec3, t: f32, prev: &mut f32) -> Vec3 {
 
 /// The pose `t` of the way from `a` to `b`.
 pub fn mix(a: &Pose, b: &Pose, t: f32) -> Pose {
-    mix_turning(a, b, t, &mut [f32::NAN; 2])
+    mix_turning(a, b, t, &mut f32::NAN.clone())
 }
 
-fn mix_turning(a: &Pose, b: &Pose, t: f32, turn: &mut [f32; 2]) -> Pose {
+/// [`mix`], turning the way it turned last frame. The point each view looks at interpolates, and
+/// the eye hangs off it: mixing the eyes instead swings a subject both views hold out of frame
+/// while they turn.
+fn mix_turning(a: &Pose, b: &Pose, t: f32, turn: &mut f32) -> Pose {
+    let forward = mix_dir_turning(a.forward, b.forward, t, turn);
+    let focus = a.focus + (b.focus - a.focus) * t;
+    let look = (a.eye + a.forward * a.focus).lerp(b.eye + b.forward * b.focus, t);
     Pose {
-        eye: a.eye.lerp(b.eye, t),
-        forward: mix_dir_turning(a.forward, b.forward, t, &mut turn[0]),
+        eye: look - forward * focus,
+        forward,
         fov: a.fov + (b.fov - a.fov) * t,
-        focus: a.focus + (b.focus - a.focus) * t,
-    }
-}
-
-/// The pose `t` of the way from `a` to `b` about `pivot`: the eyes' bearing, elevation and
-/// distance from the pivot interpolate, so the eye swings round the pivot rather than cutting
-/// the chord between the two eyes (through the track between them). The elevation follows
-/// `rise` instead of `t`.
-pub fn mix_around(a: &Pose, b: &Pose, t: f32, rise: f32, pivot: Vec3) -> Pose {
-    mix_around_turning(a, b, t, rise, pivot, &mut [f32::NAN; 2])
-}
-
-fn mix_around_turning(
-    a: &Pose,
-    b: &Pose,
-    t: f32,
-    rise: f32,
-    pivot: Vec3,
-    turn: &mut [f32; 2],
-) -> Pose {
-    let polar = |e: Vec3| {
-        let o = e - pivot;
-        let r = o.length().max(1e-4);
-        (o.x.atan2(o.z), (o.y / r).clamp(-1.0, 1.0).asin(), r)
-    };
-    let ((aa, ea, ra), (ab, eb, rb)) = (polar(a.eye), polar(b.eye));
-    let (az, el, r) = (
-        aa + turn_near(ab - aa, &mut turn[1]) * t,
-        ea + (eb - ea) * rise,
-        ra + (rb - ra) * t,
-    );
-    let o = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos()) * r;
-    Pose {
-        eye: pivot + o,
-        forward: mix_dir_turning(a.forward, b.forward, t, &mut turn[0]),
-        fov: a.fov + (b.fov - a.fov) * t,
-        focus: a.focus + (b.focus - a.focus) * t,
+        focus,
     }
 }
 
@@ -443,86 +386,6 @@ pub fn wrap_angle(a: f32) -> f32 {
     let t = std::f32::consts::TAU;
     let a = a.rem_euclid(t);
     if a > std::f32::consts::PI { a - t } else { a }
-}
-
-/// The follow shot's action window: its bounding-box centre, the radius around that centre that
-/// holds every point (plus the marble's pad), and the chord from the oldest trail point to the end
-/// of the look-ahead.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ActionWindow {
-    pub centre: Vec3,
-    pub radius: f32,
-    pub chord: Vec3,
-    /// The look-ahead from the marble.
-    pub lead: Vec3,
-    /// Every point of the window.
-    pub points: Vec<Vec3>,
-}
-
-/// The action window of a marble with recent path `hist` (oldest first): the trail, the marble,
-/// its look-ahead along its velocity, and the points of `interest` near that path.
-pub fn action_window(
-    m: MarbleIn,
-    hist: &[(f32, Vec3)],
-    ahead: f32,
-    interest: &[Vec3],
-) -> ActionWindow {
-    let speed = m.v.length();
-    let lead = if speed > 1e-3 {
-        m.v / speed * (speed * FOLLOW_LEAD_S).max(ahead)
-    } else {
-        Vec3::ZERO
-    };
-    let mut pts: Vec<Vec3> = hist.iter().map(|(_, p)| *p).collect();
-    pts.extend((1..=4).map(|k| m.p + lead * (k as f32 / 4.0)));
-    pts.push(m.p);
-    let path = pts.clone();
-    pts.extend(
-        interest
-            .iter()
-            .copied()
-            .filter(|q| path.iter().any(|p| p.distance(*q) < FOLLOW_INTEREST_M)),
-    );
-    let (lo, hi) = pts
-        .iter()
-        .fold((pts[0], pts[0]), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
-    let centre = (lo + hi) * 0.5;
-    let radius = pts.iter().map(|p| p.distance(centre)).fold(0.0, f32::max) + MARBLE_PAD_M;
-    let oldest = hist.first().map_or(m.p, |(_, p)| *p);
-    ActionWindow {
-        centre,
-        radius,
-        chord: m.p + lead - oldest,
-        lead,
-        points: pts,
-    }
-}
-
-/// Distance from `centre` along `-forward` at which every one of `points` (padded by the marble)
-/// sits inside a view of vertical field of view `fov` and width/height `aspect`, `margin` loose.
-/// Points are measured in the view's own basis, so a path running away from the camera, which
-/// the view foreshortens, costs little distance.
-pub fn fit_points(
-    points: &[Vec3],
-    centre: Vec3,
-    forward: Vec3,
-    fov: f32,
-    aspect: f32,
-    margin: f32,
-) -> f32 {
-    let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
-    let up = right.cross(forward);
-    let tv = (fov * 0.5).tan().max(1e-3);
-    let th = tv * aspect.max(0.1);
-    points
-        .iter()
-        .map(|p| {
-            let r = *p - centre;
-            let h = (r.dot(right).abs() + MARBLE_PAD_M) * margin / th;
-            let v = (r.dot(up).abs() + MARBLE_PAD_M) * margin / tv;
-            h.max(v) - r.dot(forward)
-        })
-        .fold(0.0, f32::max)
 }
 
 /// A piece that hides the marble (a drop shaft, a tower, a tunnel, a hole): its box, and where the
@@ -636,9 +499,6 @@ pub struct Frame<'a> {
     pub aspect: f32,
     /// Completed runs (a change is a restart).
     pub run: u32,
-    /// Points of interest (mechanisms, zone targets): the follow shot's action window takes in
-    /// those near the marble's path.
-    pub interest: &'a [Vec3],
     /// Pieces that hide the marble, and where it comes out of each.
     pub hidden: &'a [HiddenPath],
     /// Solid track that can block the view.
@@ -718,8 +578,6 @@ struct Shot {
     rule: Rule,
     marble: Option<usize>,
     started: bool,
-    eye: Vec3,
-    eye_vel: Vec3,
     look: Vec3,
     look_vel: Vec3,
     /// Framing: the bearing captured at the start, and the smoothed distance.
@@ -728,92 +586,121 @@ struct Shot {
     dist_vel: Vec3,
     /// Orbit angle.
     angle: f32,
-    /// Follow: the shot's own clock, the marble's recent path (time, position), the yaw rate, and
-    /// the last heading, held while the marble is nearly still.
+    /// Follow: the shot's own clock, the marble's recent path (time, position), its smoothed
+    /// velocity and speed, the yaw rate, and the travel direction's bearing.
     clock: f32,
     hist: Vec<(f32, Vec3)>,
+    vel: Vec3,
+    speed: f32,
     yaw_rate: f32,
     heading: Option<f32>,
-    /// Follow: the clear-view move in play (extra elevation and bearing), the elevation's
-    /// rate-limited state, and how long the plain view has been clear.
-    clear: (f32, f32),
+    /// Follow: the view it is turning to (bearing, rise), and how long another has been better.
+    goal: (f32, f32),
+    better_s: f32,
+    /// Framing: the rise in play, and how long the plain view has been clear. `lift` is the eased
+    /// rise of either shot.
+    rise: f32,
     lift: f32,
     lift_rate: f32,
-    /// Framing: the eased bearing swing of the clear-view move.
-    swing: f32,
-    swing_rate: f32,
     plain_clear_s: f32,
-    lead_k: f32,
     last: Option<Pose>,
 }
 
 impl Shot {
-    /// Picks the clear-view move in play from `moves` (cheapest first) and eases the elevation
-    /// towards it with the follow rate limits. `clear` tests a move from where the shot is going,
-    /// `blocked_now` says the camera's own eye is blocked (its springs lag), and `off` turns the
-    /// search off (nothing solid). `at` is where the camera is now: its eased elevation and its
-    /// bearing offset from the shot's own bearing.
-    #[allow(clippy::too_many_arguments)]
-    fn avoid(
-        &mut self,
-        off: bool,
-        first: bool,
-        dt: f32,
-        clear: &dyn Fn((f32, f32)) -> bool,
-        blocked_now: bool,
-        at: (f32, f32),
-        moves: &[(f32, f32)],
-    ) {
-        if off {
-            self.clear = (0.0, 0.0);
-            self.plain_clear_s = 0.0;
+    /// Eases a framing shot's rise towards the lowest of [`FRAME_LIFTS`] that is `clear`. The rise
+    /// in play stays while it is clear, and the plain view returns once clear for
+    /// [`CLEAR_RELEASE_S`].
+    fn rise_clear(&mut self, first: bool, dt: f32, clear: &dyn Fn(f32) -> bool) {
+        self.plain_clear_s = if clear(0.0) {
+            self.plain_clear_s + dt
         } else {
-            self.plain_clear_s = if clear((0.0, 0.0)) {
-                self.plain_clear_s + dt
-            } else {
-                0.0
-            };
-            if first || self.plain_clear_s >= CLEAR_RELEASE_S {
-                self.clear = (0.0, 0.0);
-            }
-            // The camera itself still blocked: try only the moves past the one in play.
-            let from = if !first && blocked_now {
-                moves
-                    .iter()
-                    .position(|c| *c == self.clear)
-                    .map_or(0, |i| i + 1)
-            } else {
-                0
-            };
-            if from > 0 || !clear(self.clear) {
-                // A swing keeps the side the camera is on: reversing it while the camera is still
-                // on its way leaves the eased swing where it was, behind the same piece. An
-                // escalation that runs out of moves keeps the one in play while that is clear
-                // where it is going, else starts again from the cheapest clear one on that side
-                // rather than holding a blocked view, and the other side is tried only while the
-                // camera is at its own bearing.
-                let swung = at.1.abs() >= CLEAR_SWUNG;
-                let side = if swung { at.1 } else { self.clear.1 };
-                let on_side = |c: &(f32, f32)| c.1 * side >= 0.0;
-                let first_clear = |from: usize, side_only: bool| {
-                    moves[from.min(moves.len())..]
-                        .iter()
-                        .copied()
-                        .filter(|c| !side_only || on_side(c))
-                        .find(|c| clear(*c))
-                };
-                self.clear = first_clear(from, true)
-                    .or_else(|| clear(self.clear).then_some(self.clear))
-                    .or_else(|| first_clear(0, true))
-                    .or_else(|| (!swung).then(|| first_clear(0, false))?)
-                    .unwrap_or(self.clear);
-            }
+            0.0
+        };
+        if first || self.plain_clear_s >= CLEAR_RELEASE_S {
+            self.rise = 0.0;
+        }
+        if !clear(self.rise) {
+            self.rise = FRAME_LIFTS
+                .into_iter()
+                .find(|l| clear(*l))
+                .unwrap_or(self.rise);
         }
         if first {
-            self.lift = self.clear.0;
-            self.lift_rate = 0.0;
+            (self.lift, self.lift_rate) = (self.rise, 0.0);
         } else {
-            approach(&mut self.lift, &mut self.lift_rate, self.clear.0, dt);
+            approach(&mut self.lift, &mut self.lift_rate, self.rise, dt);
+        }
+    }
+
+    /// Chooses the follow view ([`Shot::goal`]). Every candidate is a turn and a rise from where the
+    /// camera is, and costs its turn and rise, the angle it is off the travel direction past
+    /// [`FOLLOW_SLACK`], and how much of the marble's next moments solid track hides from it. The
+    /// view in play stays until another is better by [`FOLLOW_REPLAN_COST`] for
+    /// [`FOLLOW_REPLAN_S`]; `now` takes the best at once (nothing on screen to keep).
+    fn plan_view(&mut self, f: &Frame, m: MarbleIn, base: f32, dist: f32, now: bool) {
+        // While the marble is in a hidden path the view must see where it comes out.
+        let probes = match f.hidden.iter().find(|h| h.contains(m.p)) {
+            Some(h) => [(h.exit, 1.0), (h.exit, 0.0), (h.exit, 0.0)],
+            None => [
+                (m.p, 1.0),
+                (m.p + self.vel * 0.2, 0.6),
+                (m.p + self.vel * 0.4, 0.4),
+            ],
+        };
+        let reach = dist + 0.4;
+        let near: Vec<Solid> = f
+            .solids
+            .iter()
+            .filter(|s| m.p.clamp(s.min, s.max).distance(m.p) < reach)
+            .copied()
+            .collect();
+        let (azimuth, heading) = (self.azimuth, self.heading);
+        let cost = |(az, rise): (f32, f32)| {
+            let eye = m.p - forward_of(az, (base + rise).min(FOLLOW_MAX_ELEVATION)) * dist;
+            let hidden: f32 = probes
+                .iter()
+                .filter(|(p, w)| *w > 0.0 && !line_of_sight(eye, *p, &near))
+                .map(|(_, w)| w)
+                .sum();
+            let off = heading.map_or(0.0, |h| {
+                FOLLOW_OFF_COST * (wrap_angle(az - h).abs() - FOLLOW_SLACK).max(0.0)
+            });
+            let turn = if now {
+                0.0
+            } else {
+                wrap_angle(az - azimuth).abs()
+            };
+            FOLLOW_TURN_COST * turn + 0.5 * rise + off + FOLLOW_HIDDEN_COST * hidden
+        };
+        let held = cost(self.goal);
+        // Nothing can beat a view this cheap by enough.
+        if !now && held < FOLLOW_REPLAN_COST {
+            self.better_s = 0.0;
+            return;
+        }
+        let from = if now {
+            self.heading.unwrap_or(azimuth)
+        } else {
+            azimuth
+        };
+        let mut best = (held, self.goal);
+        for rise in FOLLOW_RISES {
+            for turn in FOLLOW_TURNS {
+                let view = (wrap_angle(from + turn), rise);
+                let c = cost(view);
+                if c < best.0 {
+                    best = (c, view);
+                }
+            }
+        }
+        self.better_s = if held - best.0 > FOLLOW_REPLAN_COST {
+            self.better_s + f.dt.max(0.0)
+        } else {
+            0.0
+        };
+        if now || self.better_s >= FOLLOW_REPLAN_S {
+            self.goal = best.1;
+            self.better_s = 0.0;
         }
     }
 
@@ -822,8 +709,6 @@ impl Shot {
             rule,
             marble,
             started: false,
-            eye: Vec3::ZERO,
-            eye_vel: Vec3::ZERO,
             look: Vec3::ZERO,
             look_vel: Vec3::ZERO,
             azimuth: 0.0,
@@ -832,15 +717,16 @@ impl Shot {
             angle: 0.0,
             clock: 0.0,
             hist: Vec::new(),
+            vel: Vec3::ZERO,
+            speed: 0.0,
             yaw_rate: 0.0,
             heading: None,
-            clear: (0.0, 0.0),
+            goal: (0.0, 0.0),
+            better_s: 0.0,
+            rise: 0.0,
             lift: 0.0,
             lift_rate: 0.0,
-            swing: 0.0,
-            swing_rate: 0.0,
             plain_clear_s: 0.0,
-            lead_k: 1.0,
             last: None,
         }
     }
@@ -860,144 +746,72 @@ impl Shot {
         let pose = match self.rule {
             Rule::Follow { back, up, ahead } => {
                 let m = m?;
+                let toward = |tau: f32| 1.0 - (-dt / tau).exp();
                 self.clock += dt;
                 self.hist.push((self.clock, m.p));
-                let keep = self.clock - FOLLOW_TRAIL_S;
+                let keep = self.clock - FOLLOW_TRAVEL_S;
                 let old = self.hist.iter().take_while(|(t, _)| *t < keep).count();
                 self.hist.drain(..old.min(self.hist.len() - 1));
-                let mut w = action_window(m, &self.hist, ahead, f.interest);
-                // A hidden path: the marble is out of sight, so the window reaches to where it
-                // will come out, and the heading turns towards the exit.
-                let hidden = f.hidden.iter().find(|h| h.contains(m.p));
-                if let Some(h) = hidden {
-                    w.points.push(h.exit);
-                    let (lo, hi) = w
-                        .points
-                        .iter()
-                        .fold((h.exit, h.exit), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
-                    w.centre = (lo + hi) * 0.5;
-                    w.chord = h.exit - self.hist.first().map_or(m.p, |(_, p)| *p);
-                }
-                let fov = FOV_DEG.to_radians();
-                // Heading: the window's chord, from the oldest trail point to the end of the
-                // look-ahead, so a corner turns the camera before the marble and a switchback
-                // averages out instead of swinging it.
-                let chord = Vec3::new(w.chord.x, 0.0, w.chord.z);
-                let heading =
-                    (chord.length() > FOLLOW_MIN_CHORD_M).then(|| azimuth_of(Vec3::ZERO, chord));
                 if first {
-                    // Start from the bearing the camera already has, so a shot change never
-                    // swings it round: the yaw limiter turns it towards the heading from there. A
-                    // near top-down view has no bearing worth keeping, so it starts on the heading.
-                    self.azimuth = from
-                        .filter(|p| p.forward.y > -FOLLOW_TOP_DOWN_Y)
-                        .map(|p| azimuth_of(p.eye, w.centre))
-                        .or(heading)
-                        .unwrap_or(-std::f32::consts::FRAC_PI_2);
-                    self.yaw_rate = 0.0;
-                    self.heading = heading.or(Some(self.azimuth));
-                } else if let Some(h) = heading.or(self.heading) {
-                    // The bearing swing of the clear-view move in play joins the heading, through
-                    // the same yaw limiter. A nearly still marble keeps its last heading, so a
-                    // swing still turns the camera round it.
-                    self.heading = Some(h);
-                    let want = h + self.clear.1;
-                    // Rate- and acceleration-limited yaw: a slow, eased swing whatever the turn.
-                    let err = wrap_angle(want - self.azimuth);
-                    let rate = (err / FOLLOW_YAW_RESPONSE_S)
-                        .clamp(-FOLLOW_MAX_YAW_RATE, FOLLOW_MAX_YAW_RATE);
-                    let dv = FOLLOW_MAX_YAW_ACCEL * dt;
-                    self.yaw_rate += (rate - self.yaw_rate).clamp(-dv, dv);
-                    self.azimuth = wrap_angle(self.azimuth + self.yaw_rate * dt);
+                    self.vel = m.v;
+                    self.speed = m.v.length();
                 } else {
-                    self.yaw_rate = 0.0;
+                    self.vel += (m.v - self.vel) * toward(FOLLOW_VEL_SMOOTH_S);
+                    self.speed += (m.v.length() - self.speed) * toward(FOLLOW_SPEED_SMOOTH_S);
                 }
-                // Distance: the rule's close shot, pulled back to fit the action window.
-                let base = up.atan2(back);
-                let near = back.hypot(up);
-                let far = if hidden.is_some() {
-                    FOLLOW_HIDDEN_MAX_M
-                } else {
-                    FOLLOW_MAX_M
-                };
-                let view = |azimuth: f32, lift: f32| {
-                    let fwd = forward_of(azimuth, (base + lift).min(FOLLOW_MAX_ELEVATION));
-                    let d = fit_points(&w.points, w.centre, fwd, fov, f.aspect, FOLLOW_FIT_MARGIN)
-                        .clamp(near, far);
-                    (fwd, w.centre - fwd * d)
-                };
-                // Line of sight: the marble and its look-ahead must stay in view past solid track.
-                // A candidate view must be clear both at the bearing the camera has now (the yaw
-                // limiter lags a turn) and at the bearing it is heading for, and against the
-                // look-ahead as well as the marble, so the camera starts to rise or swing before
-                // the marble passes behind a piece. A hidden path is the exception: there the
-                // marble is meant to be out of sight.
-                // While the marble is hidden, the view must see the exit instead, and a little
-                // way out of it.
-                let probes: Vec<Vec3> = match hidden {
-                    Some(h) => {
-                        let mid = (h.min + h.max) * 0.5;
-                        let out = Vec3::new(h.exit.x - mid.x, 0.0, h.exit.z - mid.z);
-                        vec![h.exit, h.exit + out.normalize_or_zero() * 0.04]
-                    }
-                    None => vec![m.p, m.p + w.lead * 0.5, m.p + w.lead, m.p + w.lead * 2.0],
-                };
-                let (az, eye_now) = (self.azimuth, self.eye);
-                let aim = self.heading.unwrap_or(az);
-                let sees = |eye: Vec3| probes.iter().all(|p| line_of_sight(eye, *p, f.solids));
-                // Once the camera's own view is blocked, the bearing it has now is no constraint:
-                // a move need only be clear where it is going, so a swing can still take it out.
-                let blocked_now = !sees(eye_now);
-                self.avoid(
-                    f.solids.is_empty(),
-                    first,
-                    dt,
-                    &|(lift, swing)| {
-                        sees(view(aim + swing, lift).1) && (blocked_now || sees(view(az, lift).1))
-                    },
-                    blocked_now,
-                    (self.lift, wrap_angle(az - aim)),
-                    &CLEAR_VIEWS,
-                );
-                let (_, eye_t) = view(self.azimuth, self.lift);
-                let look_t = w.centre;
-                // While hidden, the marble's velocity is no guide to the shot: no spring lead,
-                // and it eases back in over half a second once the marble is out.
-                self.lead_k = if hidden.is_some() {
-                    0.0
-                } else {
-                    (self.lead_k + dt / 0.5).min(1.0)
-                };
-                let lead_v = m.v * self.lead_k;
-                let slow = 1.0;
+                let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+                let travel = flat(m.p - self.hist[0].1);
+                if travel.length() > FOLLOW_MIN_TRAVEL_M {
+                    self.heading = Some(azimuth_of(Vec3::ZERO, travel));
+                } else if first && flat(m.v).length() > REST_SPEED {
+                    self.heading = Some(azimuth_of(Vec3::ZERO, flat(m.v)));
+                }
+
+                // The look point: on the marble, a little ahead of it. Its target leads by the
+                // smoothed velocity × the spring's time, which cancels the spring's steady lag.
+                let lead = (self.vel * FOLLOW_LEAD_S).clamp_length_max(ahead.max(0.0));
                 if first {
-                    self.eye = eye_t;
-                    self.look = look_t;
+                    self.look = m.p + lead;
+                    self.look_vel = m.v;
                 } else {
-                    // The targets lead by the marble's velocity × smoothing time, which cancels
-                    // the springs' steady lag at constant speed.
-                    self.eye = smooth_damp(
-                        self.eye,
-                        eye_t + lead_v * FOLLOW_EYE_SMOOTH_S,
-                        &mut self.eye_vel,
-                        FOLLOW_EYE_SMOOTH_S * slow,
-                        dt,
-                    );
                     self.look = smooth_damp(
                         self.look,
-                        look_t + lead_v * FOLLOW_LOOK_SMOOTH_S,
+                        m.p + lead + self.vel * FOLLOW_LOOK_SMOOTH_S,
                         &mut self.look_vel,
-                        FOLLOW_LOOK_SMOOTH_S * slow,
+                        FOLLOW_LOOK_SMOOTH_S,
                         dt,
                     );
                 }
-                let fwd = (self.look - self.eye).normalize_or(Vec3::NEG_Z);
+
+                let base = up.atan2(back);
+                let fast = ease(self.speed / FOLLOW_FAST_M_S);
+                let dist = back.hypot(up) * (1.0 + FOLLOW_FAST_PULL * fast);
+                if first {
+                    // Start from the bearing the camera already has, so a shot change slides and
+                    // never swings. A near top-down view has none worth keeping.
+                    let kept = from
+                        .filter(|p| p.forward.y > -FOLLOW_TOP_DOWN_Y)
+                        .map(|p| (-p.forward.x).atan2(-p.forward.z));
+                    self.azimuth = kept
+                        .or(self.heading)
+                        .unwrap_or(-std::f32::consts::FRAC_PI_2);
+                    self.goal = (self.azimuth, 0.0);
+                }
+                self.plan_view(f, m, base, dist, first && from.is_none());
+                if first && from.is_none() {
+                    (self.azimuth, self.lift) = self.goal;
+                } else {
+                    let to = self.azimuth + wrap_angle(self.goal.0 - self.azimuth);
+                    approach(&mut self.azimuth, &mut self.yaw_rate, to, dt);
+                    self.azimuth = wrap_angle(self.azimuth);
+                    approach(&mut self.lift, &mut self.lift_rate, self.goal.1, dt);
+                }
+                let fwd = forward_of(self.azimuth, (base + self.lift).min(FOLLOW_MAX_ELEVATION));
                 Pose {
-                    eye: self.eye,
+                    eye: self.look - fwd * dist,
                     forward: fwd,
-                    fov,
-                    // The action area is in focus: the window's centre, not the marble point.
-                    focus: depth_to(self.eye, fwd, self.look),
+                    fov: FOV_DEG.to_radians(),
+                    focus: dist,
                 }
             }
             Rule::Frame {
@@ -1018,18 +832,25 @@ impl Shot {
                         ((b + t) * 0.5, vec![b, t])
                     }
                 };
-                let radius = pts
-                    .iter()
-                    .map(|q| q.distance(centre))
-                    .chain([
-                        m.p.distance(centre) + MARBLE_PAD_M,
-                        (m.p + m.v * FRAME_LEAD_S).distance(centre) + MARBLE_PAD_M,
-                    ])
-                    .fold(MARBLE_PAD_M, f32::max);
-                let dist = fit_distance(radius, fov, f.aspect, margin);
+                let reach = |pts: &[Vec3]| {
+                    pts.iter().map(|q| q.distance(centre)).fold(0.0, f32::max) + MARBLE_PAD_M
+                };
+                // Never closer than the follow shot, so a small target only recentres the view.
+                let dist = fit_distance(reach(&pts), fov, f.aspect, margin)
+                    .max(
+                        fit_distance(
+                            reach(&[m.p, m.p + m.v * FRAME_LEAD_S]),
+                            fov,
+                            f.aspect,
+                            margin.min(FRAME_MARBLE_MARGIN),
+                        )
+                        .min(FRAME_MARBLE_MAX_M),
+                    )
+                    .max(FOLLOW_BACK_M.hypot(FOLLOW_UP_M));
                 if first {
-                    self.azimuth =
-                        azimuth.unwrap_or_else(|| from.map_or(0.0, |p| azimuth_of(p.eye, centre)));
+                    self.azimuth = azimuth.unwrap_or_else(|| {
+                        from.map_or(0.0, |p| (-p.forward.x).atan2(-p.forward.z))
+                    });
                     self.look = centre;
                     self.dist = dist;
                 } else {
@@ -1049,53 +870,18 @@ impl Shot {
                     self.dist += (next - self.dist).clamp(-cap, cap);
                 }
                 // The marble stays in sight past solid track: the view rises when it would not.
-                // A shot with a set bearing keeps it and only rises; one that took its bearing
-                // from the camera may also swing round.
+                // While the marble is in a hidden path the view must see the exit instead.
                 let (az, look, dist) = (self.azimuth, self.look, self.dist);
-                let eye_at = |lift: f32, swing: f32| {
-                    look - forward_of(az + swing, (elevation + lift).min(FOLLOW_MAX_ELEVATION))
-                        * dist
+                let view = |lift: f32| forward_of(az, (elevation + lift).min(FOLLOW_MAX_ELEVATION));
+                let probes = match f.hidden.iter().find(|h| h.contains(m.p)) {
+                    Some(h) => [h.exit, h.exit],
+                    None => [m.p, m.p + m.v * 0.25],
                 };
-                // While the marble is in a hidden path the view must see the exit instead, and a
-                // little way out of it, as the follow shot's does: the camera is then already
-                // round when the marble comes out, rather than easing back from the swing it took
-                // on the way in.
-                let probes: Vec<Vec3> = match f.hidden.iter().find(|h| h.contains(m.p)) {
-                    Some(h) => {
-                        let mid = (h.min + h.max) * 0.5;
-                        let out = Vec3::new(h.exit.x - mid.x, 0.0, h.exit.z - mid.z);
-                        vec![h.exit, h.exit + out.normalize_or_zero() * 0.04]
-                    }
-                    None => vec![m.p, m.p + m.v * 0.25, m.p + m.v * 0.5],
-                };
-                let eye_now = eye_at(self.lift, self.swing);
-                let moves: &[(f32, f32)] = if azimuth.is_some() {
-                    &FRAME_LIFTS
-                } else {
-                    &FRAME_VIEWS
-                };
-                self.avoid(
-                    f.solids.is_empty(),
-                    first,
-                    dt,
-                    &|(lift, swing)| {
-                        let e = eye_at(lift, swing);
-                        probes.iter().all(|p| line_of_sight(e, *p, f.solids))
-                    },
-                    !line_of_sight(eye_now, probes[0], f.solids),
-                    (self.lift, self.swing),
-                    moves,
-                );
-                if first {
-                    self.swing = self.clear.1;
-                    self.swing_rate = 0.0;
-                } else {
-                    approach(&mut self.swing, &mut self.swing_rate, self.clear.1, dt);
-                }
-                let fwd = forward_of(
-                    az + self.swing,
-                    (elevation + self.lift).min(FOLLOW_MAX_ELEVATION),
-                );
+                self.rise_clear(first, dt, &|lift| {
+                    let eye = look - view(lift) * dist;
+                    probes.iter().all(|p| line_of_sight(eye, *p, f.solids))
+                });
+                let fwd = view(self.lift);
                 let eye = self.look - fwd * self.dist;
                 let focus_m = match (focus, target) {
                     (Focus::Distance { m }, _) => m,
@@ -1176,12 +962,9 @@ enum Layer {
         to: Box<Shot>,
         t: f32,
         dur: f32,
-        /// A retarget blend's pivot, the incoming marble's latest position: the eye swings round
-        /// it ([`mix_around`]) rather than along the chord from the old marble's view.
-        around: Option<Vec3>,
-        /// The bearing turns (view, eye about the pivot) the blend made last frame, so it keeps
-        /// turning the same way ([`turn_near`]); NaN until its first frame.
-        turn: [f32; 2],
+        /// The bearing turn the blend made last frame, so it keeps turning the same way
+        /// ([`turn_near`]); NaN until its first frame.
+        turn: f32,
     },
 }
 
@@ -1213,10 +996,9 @@ impl Layer {
                 to,
                 t,
                 dur,
-                around,
                 turn,
             } => match (from.last_pose(), to.last) {
-                (Some(a), Some(b)) => Some(blend(&a, &b, *t / *dur, *around, &mut turn.clone())),
+                (Some(a), Some(b)) => Some(mix_turning(&a, &b, ease(*t / *dur), &mut turn.clone())),
                 (a, b) => b.or(a),
             },
         }
@@ -1232,20 +1014,14 @@ impl Layer {
                 to,
                 t,
                 dur,
-                around,
                 turn,
             } => {
                 let a = from.eval(f, None);
                 let b = to.eval(f, a.as_ref().or(start));
                 *t = (*t + f.dt.max(0.0)).min(*dur);
                 let progress = *t / *dur;
-                if around.is_some()
-                    && let Some(m) = to.marble.and_then(|i| f.marbles.get(i))
-                {
-                    *around = Some(m.p);
-                }
                 let pose = match (a, b) {
-                    (Some(a), Some(b)) => Some(blend(&a, &b, progress, *around, turn)),
+                    (Some(a), Some(b)) => Some(mix_turning(&a, &b, ease(progress), turn)),
                     (a, b) => b.or(a),
                 };
                 if *t >= *dur {
@@ -1261,21 +1037,6 @@ impl Layer {
             Self::Shot(s) | Self::Blend { to: s, .. } => Some(s),
             Self::Frozen(_) => None,
         }
-    }
-}
-
-/// A blend's pose `progress` (0 to 1, linear) of the way: about its pivot when it has one
-/// ([`mix_around`]), else along the chord, both eased. About a pivot the elevation leads on an
-/// ease-out: an old view level with the new marble looks through the track around it, and
-/// rising first clears it soonest.
-fn blend(a: &Pose, b: &Pose, progress: f32, around: Option<Vec3>, turn: &mut [f32; 2]) -> Pose {
-    let w = ease(progress);
-    match around {
-        Some(pivot) => {
-            let u = 1.0 - progress;
-            mix_around_turning(a, b, w, 1.0 - u * u * u, pivot, turn)
-        }
-        None => mix_turning(a, b, w, turn),
     }
 }
 
@@ -1345,7 +1106,7 @@ pub struct Director {
     pub diag: DirectorDiag,
     /// The rise applied to the mixed pose when a blend between two clear shots still looks
     /// through solid track: the move in play, its eased state, and the plain view's clear time.
-    post: (f32, f32),
+    post: f32,
     post_lift: f32,
     post_rate: f32,
     post_clear_s: f32,
@@ -1507,17 +1268,12 @@ impl Director {
                         from.freeze_at(MAX_DEPTH - 2);
                     }
                     self.diag.blends += 1;
-                    // The followed marble changed: swing round the new one.
-                    let around = (retarget && !restarted)
-                        .then(|| self.followed.and_then(|i| f.marbles.get(i)).map(|m| m.p))
-                        .flatten();
                     Layer::Blend {
                         from: Box::new(from),
                         to: shot,
                         t: 0.0,
                         dur,
-                        around,
-                        turn: [f32::NAN; 2],
+                        turn: f32::NAN,
                     }
                 }
             });
@@ -1578,7 +1334,7 @@ impl Director {
         let Some(m) = m.filter(|m| {
             blending && !f.solids.is_empty() && !f.hidden.iter().any(|h| h.contains(m.p))
         }) else {
-            self.post = (0.0, 0.0);
+            self.post = 0.0;
             approach(&mut self.post_lift, &mut self.post_rate, 0.0, dt);
             return self.lifted(p, None);
         };
@@ -1595,10 +1351,10 @@ impl Director {
             0.0
         };
         if self.post_clear_s >= CLEAR_RELEASE_S {
-            self.post = (0.0, 0.0);
+            self.post = 0.0;
         }
         let blocked_now = !clear(self.post_lift);
-        if blocked_now || !clear(self.post.0) {
+        if blocked_now || !clear(self.post) {
             let from = FRAME_LIFTS
                 .iter()
                 .position(|c| *c == self.post)
@@ -1606,14 +1362,14 @@ impl Director {
             self.post = FRAME_LIFTS[from.min(FRAME_LIFTS.len() - 1)..]
                 .iter()
                 .copied()
-                .find(|c| clear(c.0))
+                .find(|c| clear(*c))
                 // No lift clears (the marble is under a piece): rising further buys nothing.
                 .unwrap_or(self.post);
         }
         approach_with(
             &mut self.post_lift,
             &mut self.post_rate,
-            self.post.0,
+            self.post,
             dt,
             BLEND_RISE_ACCEL,
         );
@@ -1663,7 +1419,6 @@ mod tests {
             dt: DT,
             aspect: 16.0 / 9.0,
             run,
-            interest: &[],
             ..Default::default()
         }
     }
@@ -1887,7 +1642,6 @@ mod tests {
                         dt: DT,
                         aspect,
                         run: i as u32,
-                        interest: &[],
                         ..Default::default()
                     },
                     None,
@@ -1927,7 +1681,7 @@ mod tests {
         low.name = "low".into();
         low.volume = Volume::Box {
             min: [0.0, 0.0, -0.1],
-            max: [2.0, 0.3, 0.1],
+            max: [1.2, 0.3, 0.1],
         };
         low.hold_s = 0.5;
         let high = axis_zone();
@@ -1939,21 +1693,21 @@ mod tests {
                 v: Vec3::new(0.5, 0.0, 0.0),
             }]
         };
-        d.update(&frame(&at(0.5), 0), Some((0, Rule::FOLLOW)), &zones);
+        d.update(&frame(&at(0.8), 0), Some((0, Rule::FOLLOW)), &zones);
         assert_eq!(d.diag.zone, Some(0));
         d.update(&frame(&at(1.0), 0), Some((0, Rule::FOLLOW)), &zones);
         assert_eq!(d.diag.zone, Some(1), "the higher priority wins");
         // Just out of both, still in frame: the hold keeps zone 0 for 0.5 s, then the cue returns.
         for _ in 0..20 {
-            d.update(&frame(&at(2.02), 0), Some((0, Rule::FOLLOW)), &zones);
+            d.update(&frame(&at(1.22), 0), Some((0, Rule::FOLLOW)), &zones);
         }
         assert_eq!(d.diag.zone, Some(0));
         for _ in 0..30 {
-            d.update(&frame(&at(2.02), 0), Some((0, Rule::FOLLOW)), &zones);
+            d.update(&frame(&at(1.22), 0), Some((0, Rule::FOLLOW)), &zones);
         }
         assert_eq!(d.diag.source, Some("cue"));
         // A marble that leaves the frame ends the hold once it has been out for HOLD_EXIT_S.
-        d.update(&frame(&at(0.5), 0), Some((0, Rule::FOLLOW)), &zones);
+        d.update(&frame(&at(0.8), 0), Some((0, Rule::FOLLOW)), &zones);
         assert_eq!(d.diag.zone, Some(0));
         let mut out_s = 0.0;
         while out_s + DT < HOLD_EXIT_S {
@@ -2048,46 +1802,100 @@ mod tests {
         (-f.x).atan2(-f.z)
     }
 
-    /// Through a 90° corner the marble's heading turns at v / r = 5.6 rad/s; the follow camera's
-    /// view turns under 1 rad/s (measured 0.93, 53°/s) and its yaw rate changes under 3 rad/s²
-    /// (measured 1.98): the limits are [`FOLLOW_MAX_YAW_RATE`] and [`FOLLOW_MAX_YAW_ACCEL`].
-    #[test]
-    fn a_corner_does_not_whip_the_follow_camera() {
-        let path = corner_path(0.5, 60, 120);
+    /// The follow camera's peak yaw rate and acceleration over `path`, and the poses.
+    fn follow(path: &[MarbleIn], solids: &[Solid]) -> (f32, f32, Vec<Pose>) {
         let mut d = Director::default();
-        let (mut last, mut prev_rate) = (None::<f32>, 0f32);
-        let (mut peak_rate, mut peak_accel) = (0f32, 0f32);
-        for (i, m) in path.iter().enumerate() {
-            let p = d
-                .update(
-                    &frame(std::slice::from_ref(m), 0),
+        let poses: Vec<Pose> = path
+            .iter()
+            .map(|m| {
+                d.update(
+                    &Frame {
+                        solids,
+                        ..frame(std::slice::from_ref(m), 0)
+                    },
                     Some((0, Rule::FOLLOW)),
                     &[],
                 )
-                .unwrap();
-            let yaw = yaw_of(p.forward);
-            if let Some(l) = last {
-                let rate = wrap_angle(yaw - l) / DT;
-                peak_rate = peak_rate.max(rate.abs());
-                if i > 2 {
-                    peak_accel = peak_accel.max(((rate - prev_rate) / DT).abs());
-                }
-                prev_rate = rate;
-            }
-            last = Some(yaw);
+                .unwrap()
+            })
+            .collect();
+        let rates: Vec<f32> = poses
+            .windows(2)
+            .map(|w| wrap_angle(yaw_of(w[1].forward) - yaw_of(w[0].forward)) / DT)
+            .collect();
+        let peak = |v: &mut dyn Iterator<Item = f32>| v.fold(0f32, |a, x| a.max(x.abs()));
+        (
+            peak(&mut rates.iter().copied()),
+            peak(&mut rates.windows(2).map(|w| (w[1] - w[0]) / DT)),
+            poses,
+        )
+    }
+
+    /// A 90° corner never turns the follow camera: the side view it becomes is as good.
+    #[test]
+    fn a_corner_does_not_turn_the_follow_camera() {
+        let (rate, _, poses) = follow(&corner_path(0.5, 60, 240), &[]);
+        assert!(rate < 1e-3, "peak yaw rate {rate} rad/s");
+        for (p, m) in poses.iter().zip(&corner_path(0.5, 60, 240)) {
+            assert!(in_frame(p, 16.0 / 9.0, m.p, 0.6), "{} off centre", m.p);
         }
-        println!("corner: peak yaw {peak_rate:.3} rad/s, accel {peak_accel:.3} rad/s²");
-        assert!(peak_rate < 1.0, "peak yaw rate {peak_rate} rad/s");
+    }
+
+    /// A marble that comes back towards the camera does turn it, once, within the yaw limits, and
+    /// only until the marble no longer runs at the lens.
+    #[test]
+    fn a_hairpin_turns_the_follow_camera_once_and_gently() {
+        let mut path = corner_path(0.4, 90, 1);
+        // The second half of the hairpin: back along −X, 0.18 m over.
+        let (mut p, r) = (path.last().unwrap().p, 0.09);
+        let c = p - Vec3::X * r;
+        for k in 1..=22 {
+            let a = std::f32::consts::FRAC_PI_2 * k as f32 / 22.0;
+            p = c + Vec3::new(a.cos() * r, 0.0, -a.sin() * r);
+            path.push(MarbleIn {
+                p,
+                v: Vec3::new(-a.sin(), 0.0, -a.cos()) * 0.4,
+            });
+        }
+        for _ in 0..240 {
+            p.x -= 0.4 * DT;
+            path.push(MarbleIn {
+                p,
+                v: Vec3::NEG_X * 0.4,
+            });
+        }
+        let (rate, accel, poses) = follow(&path, &[]);
         assert!(
-            peak_accel < 3.0,
-            "peak yaw acceleration {peak_accel} rad/s²"
+            rate <= FOLLOW_MAX_YAW_RATE + 0.01,
+            "peak yaw rate {rate} rad/s"
         );
-        // It still ends up behind the marble on the new heading.
+        assert!(accel < 3.0, "peak yaw acceleration {accel} rad/s²");
+        let yaws: Vec<f32> = poses.iter().map(|p| yaw_of(p.forward)).collect();
+        let turned: f32 = yaws.windows(2).map(|w| wrap_angle(w[1] - w[0]).abs()).sum();
+        let net = wrap_angle(yaws[yaws.len() - 1] - yaws[0]).abs();
+        assert!(net > 0.5, "it turned {net} rad");
+        assert!(turned < net + 0.15, "turned {turned} rad for {net} net");
+        let off = wrap_angle(yaws[yaws.len() - 1] - std::f32::consts::FRAC_PI_2).abs();
         assert!(
-            wrap_angle(last.unwrap() - 0.0).abs() < 0.35,
-            "final yaw {:?}",
-            last
+            off <= FOLLOW_SLACK + 0.1,
+            "still {off} rad off the travel direction"
         );
+    }
+
+    /// A marble rattling in a finish cup (small moves in every direction) leaves the view alone.
+    #[test]
+    fn a_marble_rattling_in_place_does_not_turn_the_follow_camera() {
+        let path: Vec<MarbleIn> = (0..360)
+            .map(|k| {
+                let a = k as f32 * 0.4;
+                MarbleIn {
+                    p: Vec3::new(a.cos() * 0.01, 0.1, a.sin() * 0.01),
+                    v: Vec3::new(-a.sin(), 0.0, a.cos()) * 0.24,
+                }
+            })
+            .collect();
+        let (rate, ..) = follow(&path, &[]);
+        assert!(rate < 1e-3, "peak yaw rate {rate} rad/s");
     }
 
     /// On a straight the look point leads the marble and the eye trails it.
@@ -2107,31 +1915,12 @@ mod tests {
         let look = pose.look();
         assert!(look.x - m.p.x > 0.03, "look {look} vs marble {}", m.p);
         assert!(pose.eye.x < m.p.x, "eye {} is behind", pose.eye);
-        // The focus is on the action window's centre, ahead of the marble.
+        // The focus is on the look point, ahead of the marble.
         let marble_depth = (m.p - pose.eye).dot(pose.forward);
         assert!(
             pose.focus > marble_depth,
             "focus {} vs marble {marble_depth}",
             pose.focus
-        );
-    }
-
-    /// A mechanism just ahead joins the action window and pulls the look point towards it.
-    #[test]
-    fn a_point_of_interest_ahead_joins_the_action_window() {
-        let m = MarbleIn {
-            p: Vec3::new(0.0, 0.1, 0.0),
-            v: Vec3::X * 0.5,
-        };
-        let hist = [(0.0, Vec3::new(-0.15, 0.1, 0.0))];
-        let plain = action_window(m, &hist, FOLLOW_AHEAD_M, &[]);
-        let side = [Vec3::new(0.2, 0.1, 0.055), Vec3::new(2.0, 0.1, 0.0)];
-        let with = action_window(m, &hist, FOLLOW_AHEAD_M, &side);
-        assert!(with.centre.z > plain.centre.z + 0.02);
-        assert!(with.radius > plain.radius);
-        assert!(
-            plain.centre.x > m.p.x,
-            "the window leans ahead of the marble"
         );
     }
 
@@ -2241,9 +2030,6 @@ mod tests {
         assert!(yaw < 1.0, "peak yaw rate {yaw} rad/s");
     }
 
-    /// A tall piece stands where the plain follow view of the corner would look through it. With
-    /// the solids known, the camera rises or swings ahead of the blockage, within the follow rate
-    /// limits, and sees the marble in at least 95% of frames.
     /// When the followed marble finishes, the director moves on to the newest moving marble (the
     /// most run ahead), not the oldest, and stays on it while older ones finish or get bumped.
     #[test]
@@ -2291,57 +2077,54 @@ mod tests {
         }
     }
 
+    /// A wall that keeps hiding the marble moves the camera to a view past it; a post it only
+    /// passes behind does not.
     #[test]
-    fn a_tall_piece_never_hides_the_followed_marble() {
-        let path = corner_path(0.5, 60, 120);
-        let run = |solids: &[Solid]| {
-            let mut d = Director::default();
-            path.iter()
-                .map(|m| {
-                    d.update(
-                        &Frame {
-                            marbles: std::slice::from_ref(m),
-                            dt: DT,
-                            aspect: 16.0 / 9.0,
-                            solids,
-                            ..Default::default()
-                        },
-                        Some((0, Rule::FOLLOW)),
-                        &[],
-                    )
-                    .unwrap()
-                })
-                .collect::<Vec<Pose>>()
+    fn a_wall_moves_the_follow_camera_and_a_passing_post_does_not() {
+        let path = corner_path(0.2, 600, 0);
+        // The view looks along −Z, across the track.
+        let side = Pose {
+            eye: Vec3::new(0.0, 0.4, 0.3),
+            forward: Vec3::new(0.0, -0.7, -0.7).normalize(),
+            fov: FOV_DEG.to_radians(),
+            focus: 0.42,
         };
-        // The tower: a 40 mm column, 0.3 m tall, halfway along the plain view's line of sight
-        // to the marble a little after the corner.
-        let plain = run(&[]);
-        let k = 150;
-        let mid = (plain[k].eye + path[k].p) * 0.5;
-        let tower = Solid {
-            min: Vec3::new(mid.x - 0.02, 0.0, mid.z - 0.02),
-            max: Vec3::new(mid.x + 0.02, 0.3, mid.z + 0.02),
-        };
-        assert!(path.iter().all(|m| !tower.contains(m.p)), "off the path");
-        let solids = [tower];
-        let seen = |poses: &[Pose]| {
-            poses
+        let run = |solid: Solid| {
+            let mut s = Shot::new(Rule::FOLLOW, Some(0));
+            let solids = [solid];
+            let poses: Vec<Pose> = path
                 .iter()
-                .zip(&path)
-                .filter(|(p, m)| line_of_sight(p.eye, m.p, &solids))
-                .count() as f32
-                / path.len() as f32
+                .map(|m| {
+                    let f = Frame {
+                        solids: &solids,
+                        ..frame(std::slice::from_ref(m), 0)
+                    };
+                    s.eval(&f, Some(&side)).unwrap()
+                })
+                .collect();
+            let seen = |from: usize| {
+                poses[from..]
+                    .iter()
+                    .zip(&path[from..])
+                    .filter(|(p, m)| line_of_sight(p.eye, m.p, &solids))
+                    .count() as f32
+                    / (path.len() - from) as f32
+            };
+            (peak_rates(&poses), seen(360))
         };
-        let blind = seen(&plain);
-        assert!(blind < 0.95, "the tower blocks the plain view ({blind})");
-        let avoided = run(&solids);
-        let clear = seen(&avoided);
-        let (yaw, pitch) = peak_rates(&avoided);
-        println!(
-            "line of sight: plain {blind:.3}, avoiding {clear:.3}; peak yaw {yaw:.3}, pitch {pitch:.3} rad/s"
-        );
-        assert!(clear >= 0.95, "clear line of sight in {clear} of frames");
-        assert!(yaw < 1.0, "peak yaw rate {yaw} rad/s");
-        assert!(pitch < 1.0, "peak pitch rate {pitch} rad/s");
+        let wall = Solid {
+            min: Vec3::new(0.3, 0.0, 0.05),
+            max: Vec3::new(3.0, 0.4, 0.09),
+        };
+        let ((yaw, pitch), clear) = run(wall);
+        assert!(yaw > 0.1 || pitch > 0.1, "the wall moves the camera");
+        assert!(yaw < 1.0 && pitch < 1.0, "yaw {yaw}, pitch {pitch} rad/s");
+        assert!(clear > 0.9, "clear in {clear} of frames past the wall");
+        let post = Solid {
+            min: Vec3::new(0.8, 0.0, 0.05),
+            max: Vec3::new(0.84, 0.4, 0.09),
+        };
+        let ((yaw, _), _) = run(post);
+        assert!(yaw < 1e-3, "a post turned the camera at {yaw} rad/s");
     }
 }

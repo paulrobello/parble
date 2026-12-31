@@ -250,7 +250,9 @@ pub enum CameraHint {
 /// Default hint priority: below authored zones, which a track usually gives 10 or more.
 pub const HINT_PRIORITY: i32 = 1;
 /// How long a beat holds after the marble leaves its piece.
-pub const BEAT_HOLD_MS: u32 = 900;
+pub const BEAT_HOLD_MS: u32 = 300;
+/// A hint looks down at the follow shot's own elevation, so taking it never tips the view.
+pub const HINT_ELEVATION_MDEG: i32 = 42_000;
 
 /// The camera hint of a piece id, if it has one.
 pub fn piece_hint(id: &str) -> Option<CameraHint> {
@@ -314,7 +316,7 @@ pub fn hint_zones(track: &Track, catalog: &impl PieceCatalog) -> Vec<CameraZone>
                     target: ShotTarget::Point { at_um: centre },
                     focus: FocusOn::Marble,
                     margin_permille: 2_600,
-                    elevation_mdeg: 20_000,
+                    elevation_mdeg: HINT_ELEVATION_MDEG,
                     azimuth_mdeg: None,
                     fov_mdeg: None,
                 },
@@ -338,7 +340,7 @@ pub fn hint_zones(track: &Track, catalog: &impl PieceCatalog) -> Vec<CameraZone>
                         target: ShotTarget::Axis { base_um, height_um },
                         focus: FocusOn::Marble,
                         margin_permille: 1_600,
-                        elevation_mdeg: 18_000,
+                        elevation_mdeg: HINT_ELEVATION_MDEG,
                         azimuth_mdeg: None,
                         fov_mdeg: None,
                     },

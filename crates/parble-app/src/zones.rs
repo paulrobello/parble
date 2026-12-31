@@ -1,17 +1,16 @@
 //! Camera zones for the director: the loaded track's authored zones and its pieces' default camera
-//! hints (`parble_core::camera_zone`), converted to the renderer's metre units, and the points of
-//! interest (mechanism centres) the follow shot's action window takes in. Without a loaded track
-//! the scenario's own track is used: `allpieces` carries one authored demo zone ([`allpieces_demo`]).
+//! hints (`parble_core::camera_zone`), converted to the renderer's metre units, and the solid and
+//! hidden parts of the track the camera looks past. Without a loaded track the scenario's own track
+//! is used: `allpieces` carries one authored demo zone ([`allpieces_demo`]).
 //!
 //! Read-only on the track model: nothing here reaches the sim, so no hash changes.
 
-use bevy::prelude::*;
+use bevy::{ecs::system::SystemParam, prelude::*};
 use parble_core::camera_zone::{self, CameraZone, FocusOn, ShotRule, ShotTarget, ZoneVolume};
 use parble_core::contract::{CELL_UM, HALF_CELL_UM};
 use parble_core::{PieceCatalog, PortFace, PortFlow, Track};
-use parble_render::camera::{CameraInterest, CameraObstacles, CameraZones};
+use parble_render::camera::{CameraObstacles, CameraZones};
 use parble_render::director::{Focus, HiddenPath, Rule, Solid, Target, Volume, Zone, ZoneSource};
-use std::collections::{BTreeMap, BTreeSet};
 
 use crate::SimClock;
 use crate::agent::Scenario;
@@ -139,23 +138,6 @@ pub fn zones_for(track: &Track) -> Vec<Zone> {
         .collect()
 }
 
-/// The centres of the track's mechanism placements' anchor cells (metres).
-pub fn interest_for(track: &Track) -> Vec<Vec3> {
-    track
-        .placements
-        .iter()
-        .filter(|p| p.piece.family() == "mech")
-        .map(|p| {
-            let a = p.anchor;
-            Vec3::new(
-                m(a.x * CELL_UM),
-                m(a.y * CELL_UM + HALF_CELL_UM),
-                m(a.z * CELL_UM),
-            )
-        })
-        .collect()
-}
-
 /// Pieces that hide the marble on its way through: drop shafts, redirects (a drop that turns),
 /// the tower socket and the one-way hole.
 pub fn hides_marble(id: &str) -> bool {
@@ -169,37 +151,65 @@ pub fn hides_marble(id: &str) -> bool {
     .any(|p| id.starts_with(p))
 }
 
-/// Inset of a solid's box from its cells (metres), so a marble in a groove at a block's top edge
-/// does not count as hidden by the block beside it.
+/// Inset of a solid's box from its cells (metres), so a view along a cell's face is clear.
 const SOLID_INSET_M: f32 = 0.004;
+/// A rail is 36 mm wide in its 60 mm cell.
+const RAIL_INSET_M: f32 = 0.012;
+/// A channel piece is solid this far above its channel floor (metres), under every marble's centre
+/// but the mini's: a view along or down into the channel is clear, one from below is not.
+const CHANNEL_SOLID_UM: i32 = 6_000;
+/// A rail's shell reaches this far below its channel floor (contract §5.3).
+const RAIL_SHELL_UM: i32 = 4_000;
 
-/// The track's hidden paths and solid columns, for the follow shot.
+/// The track's hidden paths and solids, for the camera.
 ///
 /// A hidden path is a placement of a [`hides_marble`] piece: its cells' box, and its exit, the
 /// world position of its `Out` port (the last port when none is `Out`) on the port's face, at the
-/// port's channel floor for a side port. Solids are the cells of every vertical run of two or more
-/// occupied cells in one cell column (a tower, a pillar stack, a block over a rail), one box per
-/// cell: low track the marble rolls over never counts, so only tall pieces turn the camera, and a
-/// marble running under a block (the rail joint below `blk_straight_l2` on `allpieces`) is hidden
-/// by the block's own cell, not excused by sharing its column's box.
+/// port's channel floor for a side port. Solids are one box per cell, as tall as the piece really
+/// is there: a pillar, a shaft or a tower fills its cell; an open channel fills it up to just over
+/// its floor, so the marble in the channel's next cell never counts as hidden behind it; a rail is
+/// only its thin shell, seen past from below as well as above.
 pub fn obstacles_for(track: &Track) -> CameraObstacles {
     let catalog = parble_kit::builtin();
     let half = m(HALF_CELL_UM);
     let cell = m(CELL_UM);
     let mut hidden = Vec::new();
-    let mut columns: BTreeMap<(i32, i32), BTreeSet<i32>> = BTreeMap::new();
+    let mut solids = Vec::new();
     for p in &track.placements {
         let Some(def) = catalog.get(&p.piece) else {
             continue;
         };
         let cells = p.world_cells(def);
+        let def = def.transformed(p.orientation());
+        let hides = hides_marble(p.piece.as_str());
+        let rail = p.piece.family() == "rail";
         for c in &cells {
-            columns.entry((c.x, c.z)).or_default().insert(c.y);
+            // The lowest channel floor in the cell, else in the piece's cells beside it.
+            let floor = |own: bool| {
+                def.ports
+                    .iter()
+                    .filter(|q| {
+                        let at = q.cell + p.anchor;
+                        if own { at == *c } else { at.y == c.y }
+                    })
+                    .filter_map(|q| q.level.map(|l| l.floor_um()))
+                    .min()
+            };
+            let (lo, hi) = match floor(true).or_else(|| floor(false)).filter(|_| !hides) {
+                Some(f) if rail => (f - RAIL_SHELL_UM, f + CHANNEL_SOLID_UM),
+                Some(f) => (0, f + CHANNEL_SOLID_UM),
+                None => (0, CELL_UM - 4_000),
+            };
+            let (cx, cz, y) = (m(c.x * CELL_UM), m(c.z * CELL_UM), c.y * CELL_UM);
+            let inset = half - if rail { RAIL_INSET_M } else { SOLID_INSET_M };
+            solids.push(Solid {
+                min: Vec3::new(cx - inset, m(y + lo), cz - inset),
+                max: Vec3::new(cx + inset, m(y + hi), cz + inset),
+            });
         }
-        if !hides_marble(p.piece.as_str()) || cells.is_empty() {
+        if !hides || cells.is_empty() {
             continue;
         }
-        let def = def.transformed(p.orientation());
         let Some(port) = def
             .ports
             .iter()
@@ -238,45 +248,16 @@ pub fn obstacles_for(track: &Track) -> CameraObstacles {
             exit,
         });
     }
-    let mut solids = Vec::new();
-    for ((x, z), ys) in &columns {
-        let ys: Vec<i32> = ys.iter().copied().collect();
-        let mut i = 0;
-        while i < ys.len() {
-            let mut j = i;
-            while j + 1 < ys.len() && ys[j + 1] == ys[j] + 1 {
-                j += 1;
-            }
-            if j > i {
-                let (cx, cz) = (m(x * CELL_UM), m(z * CELL_UM));
-                let inset = half - SOLID_INSET_M;
-                for y in &ys[i..=j] {
-                    solids.push(Solid {
-                        min: Vec3::new(cx - inset, m(y * CELL_UM), cz - inset),
-                        max: Vec3::new(
-                            cx + inset,
-                            m((y + 1) * CELL_UM) - SOLID_INSET_M,
-                            cz + inset,
-                        ),
-                    });
-                }
-            }
-            i = j + 1;
-        }
-    }
     CameraObstacles { hidden, solids }
 }
 
 /// The all-pieces track's vertical drop: the marble leaves the L2 run through `blk_drop_l2` at
 /// cell (24, 3, −7) and falls into the tower socket below it. The zone is a cylinder round that
 /// column; its shot pulls back and frames the column's axis, from the tower socket's floor to
-/// half a cell above the drop, with the marble, focused on the axis. It holds 0.8 s after the
-/// marble leaves the column and blends out over 1.4 s, so the pull-back reads before the camera
-/// returns to the follow shot along the rail joint.
-///
-/// The shot looks from the +z side at a set bearing. The marble leaves the socket onto the rail
-/// joint (23, 2, −7) under `blk_straight_l2`, and runs on under `blk_curve90_l2`: from above or
-/// along the run (−x) those blocks and the rail cells hide it, so only a side view sees it there.
+/// half a cell above the drop, with the marble, focused on the axis. It holds 0.4 s after the
+/// marble leaves the column and blends out over 1 s, so the pull-back reads before the camera
+/// returns to the follow shot along the rail joint. It keeps the bearing the camera came with: a
+/// set one swung the view 90° in under a second.
 pub fn allpieces_demo() -> CameraZone {
     let (x, z) = (24 * CELL_UM, -7 * CELL_UM);
     let base_um = [x, 2 * CELL_UM, z];
@@ -293,15 +274,15 @@ pub fn allpieces_demo() -> CameraZone {
                 height_um: 2 * CELL_UM + HALF_CELL_UM,
             },
             focus: FocusOn::Target,
-            margin_permille: 1_500,
-            elevation_mdeg: 30_000,
-            azimuth_mdeg: Some(0),
+            margin_permille: 1_250,
+            elevation_mdeg: 42_000,
+            azimuth_mdeg: None,
             fov_mdeg: None,
         },
         priority: 10,
         blend_in_ms: 800,
-        blend_out_ms: 1_800,
-        hold_ms: 800,
+        blend_out_ms: 1_000,
+        hold_ms: 400,
     }
 }
 
@@ -317,30 +298,41 @@ pub fn scenario_track(scenario: Scenario) -> Option<Track> {
     }
 }
 
-/// Refreshes [`CameraZones`] and [`CameraInterest`] when the loaded track changes.
+/// The camera resources a track fills.
+#[derive(SystemParam)]
+pub struct CameraTrack<'w> {
+    zones: ResMut<'w, CameraZones>,
+    obstacles: ResMut<'w, CameraObstacles>,
+}
+
+impl CameraTrack<'_> {
+    /// Fills them from `track`, or empties them.
+    pub fn set(&mut self, track: Option<&Track>) {
+        let (z, o) = track.map_or_else(
+            || (Vec::new(), CameraObstacles::default()),
+            |t| (zones_for(t), obstacles_for(t)),
+        );
+        self.zones.0 = z;
+        *self.obstacles = o;
+    }
+}
+
+/// Refreshes the [`CameraTrack`] when the loaded track changes. The editor's track changes with
+/// every edit, so the editor refreshes it itself (`editor::publish_camera_track`).
 pub fn publish_zones(
     clock: Res<SimClock>,
-    mut zones: ResMut<CameraZones>,
-    mut interest: ResMut<CameraInterest>,
-    mut obstacles: ResMut<CameraObstacles>,
+    mut camera: CameraTrack,
     mut seen: Local<Option<(u64, bool)>>,
 ) {
     let key = (clock.restarts, clock.tracks.loaded.is_some());
-    if *seen == Some(key) {
+    if clock.scenario == Scenario::Editor || *seen == Some(key) {
         return;
     }
     *seen = Some(key);
-    let track = match &clock.tracks.loaded {
-        Some(f) => Some(f.track.clone()),
-        None => scenario_track(clock.scenario),
-    };
-    let (z, i, o) = track.map_or_else(
-        || (Vec::new(), Vec::new(), CameraObstacles::default()),
-        |t| (zones_for(&t), interest_for(&t), obstacles_for(&t)),
-    );
-    zones.0 = z;
-    interest.0 = i;
-    *obstacles = o;
+    match &clock.tracks.loaded {
+        Some(f) => camera.set(Some(&f.track)),
+        None => camera.set(scenario_track(clock.scenario).as_ref()),
+    }
 }
 
 #[cfg(test)]
@@ -370,7 +362,6 @@ mod tests {
         for z in &t.camera_zones {
             assert_eq!(z.check(), Ok(()));
         }
-        assert!(interest_for(&t).len() >= 8);
     }
 
     /// The sim's own marble positions, read only: marble 0 enters the demo zone on its way down
@@ -380,7 +371,6 @@ mod tests {
         let t = scenario_track(Scenario::AllPieces).unwrap();
         let zones = zones_for(&t);
         let o = obstacles_for(&t);
-        let interest = interest_for(&t);
         let mut run = parble_sim::allpieces::run().unwrap();
         let mut d = Director::default();
         let (mut entered, mut left) = (None, None);
@@ -401,7 +391,6 @@ mod tests {
                     dt: 1.0 / 60.0,
                     aspect: 16.0 / 9.0,
                     run: 0,
-                    interest: &interest,
                     hidden: &o.hidden,
                     solids: &o.solids,
                 },
@@ -448,13 +437,13 @@ mod tests {
 
     /// The whole all-pieces run, read from the sim: outside hidden paths the camera sees the
     /// followed marble past the track's solids in more frames than without avoidance, and in at
-    /// least 95% of them.
+    /// least 85% of them (the camera before the steady follow rig scored 80% on these solids,
+    /// which count every piece; its own 95% counted only stacked cells).
     #[test]
     fn the_allpieces_run_keeps_the_marble_in_sight() {
         let t = scenario_track(Scenario::AllPieces).unwrap();
         let zones = zones_for(&t);
         let o = obstacles_for(&t);
-        let interest = interest_for(&t);
         let measure = |avoid: bool| {
             let mut run = parble_sim::allpieces::run().unwrap();
             let mut d = Director::default();
@@ -475,7 +464,6 @@ mod tests {
                         dt: 1.0 / 60.0,
                         aspect: 16.0 / 9.0,
                         run: 0,
-                        interest: &interest,
                         hidden: &o.hidden,
                         solids: if avoid { &o.solids } else { &[] },
                     },
@@ -502,7 +490,7 @@ mod tests {
             "allpieces: clear line of sight in {share:.3} of frames ({plain:.3} without avoidance)"
         );
         assert!(share > plain, "avoidance helps: {share} vs {plain}");
-        assert!(share >= 0.95, "clear in {share} of frames");
+        assert!(share >= 0.85, "clear in {share} of frames");
     }
 
     /// The tower drop zone, every pass of every marble: on each frame it plays, outside hidden
@@ -515,7 +503,6 @@ mod tests {
         let t = scenario_track(Scenario::AllPieces).unwrap();
         let zones = zones_for(&t);
         let o = obstacles_for(&t);
-        let interest = interest_for(&t);
         let aspect = 16.0 / 9.0;
         let mut run = parble_sim::allpieces::run().unwrap();
         let mut d = Director::default();
@@ -537,7 +524,6 @@ mod tests {
                     dt: 1.0 / 60.0,
                     aspect,
                     run: 0,
-                    interest: &interest,
                     hidden: &o.hidden,
                     solids: &o.solids,
                 },
@@ -590,7 +576,6 @@ mod tests {
         let t = scenario_track(Scenario::AllPieces).unwrap();
         let zones = zones_for(&t);
         let o = obstacles_for(&t);
-        let interest = interest_for(&t);
         let mut run = parble_sim::allpieces::run().unwrap();
         let mut d = Director::default();
         let mut prev: Option<parble_render::director::Pose> = None;
@@ -610,7 +595,6 @@ mod tests {
                 dt: 1.0 / 60.0,
                 aspect: 16.0 / 9.0,
                 run: 0,
-                interest: &interest,
                 hidden: &o.hidden,
                 solids: &o.solids,
             };

@@ -19,6 +19,10 @@ bevy = { workspace = true, features = ["png"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+# Generated tracks for the follow-camera traces (`src/camera_trace.rs`).
+parble-procgen = { path = "../parble-procgen" }
+
 # window.__parble and the URL query switches (P0-T6); the wasm Bridge (P0-T7).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }

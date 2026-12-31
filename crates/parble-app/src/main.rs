@@ -7,6 +7,8 @@
 mod agent;
 mod audio;
 mod bridge;
+#[cfg(test)]
+mod camera_trace;
 mod editor;
 mod gpu_recovery;
 mod persist;
@@ -60,6 +62,9 @@ struct SimClock {
     /// Bridge restarts ([`SimClock::restart`]) so far. The editor resyncs to the restarted sim's
     /// track when it changes.
     restarts: u64,
+    /// Goes up whenever the live sim is replaced, so its marbles jumped: a completed run, a bridge
+    /// restart, or an editor run, stop or reset. The director reads it as the run.
+    epoch: u32,
     /// The live sim holds still: the editor is building the run that replaces it.
     hold: bool,
 }
@@ -119,6 +124,7 @@ fn main() {
             runs: 0,
             last_run_hash: None,
             restarts: 0,
+            epoch: 0,
             hold: false,
         })
         .insert_resource(Playback::new(opts.time_scale, opts.paused))
@@ -234,6 +240,7 @@ fn advance_sim(
         if clock.sim.tick_count() >= u64::from(run_ticks) {
             clock.last_run_hash = Some(clock.sim.trajectory_hash());
             clock.runs += 1;
+            clock.epoch += 1;
             clock.sim = clock.build_run();
             frame.curr = clock.sim.marbles();
             parts.curr = part_angles(&clock.sim);
@@ -270,7 +277,7 @@ fn advance_sim(
     };
     *director = DirectorClock {
         tick: clock.sim.tick_count(),
-        run: clock.runs,
+        run: clock.epoch,
         dt: if opts.lockstep_after.is_some() {
             ticks as f32 * DT
         } else {
@@ -350,6 +357,7 @@ impl SimClock {
     /// Make `run` the live sim, shown from its current tick with no interpolation from the old one.
     fn install(&mut self, run: TrackRun, frame: &mut MarbleFrame, parts: &mut PartFrame) {
         self.sim = run;
+        self.epoch = self.epoch.wrapping_add(1);
         self.acc = 0.0;
         let now = self.sim.marbles();
         frame.prev = now.clone();
@@ -510,6 +518,7 @@ mod tests {
             runs: 0,
             last_run_hash: None,
             restarts: 0,
+            epoch: 0,
             hold: false,
         };
         assert_eq!(clock(Scenario::Ramp).run_ticks(), RAMP_10S_TICKS);

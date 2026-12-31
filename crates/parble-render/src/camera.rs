@@ -3,7 +3,7 @@
 //! the app's [`DirectorClock`] and [`CameraZones`] and writes the camera's transform, field of
 //! view and focus. Nothing here reaches the sim.
 //!
-//! The default shot is the low, close tracking shot behind the marble, with the DoF focus on the
+//! The default shot is the close, steady tracking shot, with the DoF focus just ahead of the
 //! marble. Every shot change is a smooth blend. Only a switch of camera mode (`C`, `F`, `Esc`)
 //! snaps, and resets the TAA history so the previous view never ghosts into the next.
 //!
@@ -33,8 +33,8 @@ use crate::director::{
     Director, DirectorDiag, Focus, Frame, HiddenPath, MarbleIn, Rule, Solid, Zone,
 };
 pub use crate::director::{
-    FOLLOW_AHEAD_M, FOLLOW_BACK_M, FOLLOW_EYE_SMOOTH_S, FOLLOW_LOOK_SMOOTH_S, FOLLOW_MAX_YAW_RATE,
-    FOLLOW_UP_M, FOV_DEG, smooth_damp,
+    FOLLOW_AHEAD_M, FOLLOW_BACK_M, FOLLOW_LOOK_SMOOTH_S, FOLLOW_MAX_YAW_RATE, FOLLOW_UP_M, FOV_DEG,
+    smooth_damp,
 };
 
 /// Screen positions of the marble kept for the ghost check, newest first.
@@ -91,11 +91,6 @@ impl Shot {
 /// model (authored zones and piece hints); the director tests the followed marble against it.
 #[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct CameraZones(pub Vec<Zone>);
-
-/// Points of interest for the follow shot's action window (mechanism centres, metres). The app
-/// fills it from the track; the window takes in those near the marble's path.
-#[derive(Resource, Debug, Clone, Default, PartialEq)]
-pub struct CameraInterest(pub Vec<Vec3>);
 
 /// The track's pieces that hide the marble (with their exits) and its solid pieces that can block
 /// the view, in metres. The app fills it from the track model; the follow shot reads it only.
@@ -595,7 +590,6 @@ impl Plugin for DirectorPlugin {
             .init_resource::<CameraDiag>()
             .init_resource::<EditorCamera>()
             .init_resource::<CameraZones>()
-            .init_resource::<CameraInterest>()
             .init_resource::<CameraObstacles>()
             .add_systems(
                 Update,
@@ -882,7 +876,6 @@ fn direct(
     fly_only: Res<FlyOnly>,
     cues: Res<Cues>,
     zones: Res<CameraZones>,
-    interest: Res<CameraInterest>,
     obstacles: Res<CameraObstacles>,
     overlay: Option<Res<crate::zone_overlay::ZoneOverlay>>,
     clock: Res<DirectorClock>,
@@ -962,7 +955,6 @@ fn direct(
                 dt: clock.dt.max(0.0),
                 aspect,
                 run: clock.run,
-                interest: &interest.0,
                 hidden: &obstacles.hidden,
                 solids: &obstacles.solids,
             },
