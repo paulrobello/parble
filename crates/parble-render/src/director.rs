@@ -192,6 +192,9 @@ pub enum Rule {
         back: f32,
         up: f32,
         ahead: f32,
+        /// Bearing of the view, as in [`Rule::Frame`]; `None` lets the shot plan its own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        azimuth: Option<f32>,
     },
     Frame {
         target: Target,
@@ -225,6 +228,7 @@ impl Rule {
         back: FOLLOW_BACK_M,
         up: FOLLOW_UP_M,
         ahead: FOLLOW_AHEAD_M,
+        azimuth: None,
     };
 
     pub fn name(&self) -> &'static str {
@@ -745,7 +749,12 @@ impl Shot {
         let dt = f.dt.max(0.0);
         let depth_to = |eye: Vec3, fwd: Vec3, p: Vec3| (p - eye).dot(fwd).max(0.01);
         let pose = match self.rule {
-            Rule::Follow { back, up, ahead } => {
+            Rule::Follow {
+                back,
+                up,
+                ahead,
+                azimuth,
+            } => {
                 let m = m?;
                 let toward = |tau: f32| 1.0 - (-dt / tau).exp();
                 self.clock += dt;
@@ -793,12 +802,15 @@ impl Shot {
                     let kept = from
                         .filter(|p| p.forward.y > -FOLLOW_TOP_DOWN_Y)
                         .map(|p| (-p.forward.x).atan2(-p.forward.z));
-                    self.azimuth = kept
+                    self.azimuth = azimuth
+                        .or(kept)
                         .or(self.heading)
                         .unwrap_or(-std::f32::consts::FRAC_PI_2);
                     self.goal = (self.azimuth, 0.0);
                 }
-                self.plan_view(f, m, base, dist, first && from.is_none());
+                if azimuth.is_none() {
+                    self.plan_view(f, m, base, dist, first && from.is_none());
+                }
                 if first && from.is_none() {
                     (self.azimuth, self.lift) = self.goal;
                 } else {
@@ -1392,7 +1404,8 @@ impl Director {
         let r = pivot.distance(p.eye).max(0.01);
         let az = azimuth_of(p.eye, pivot);
         let el = (-p.forward.y).clamp(-1.0, 1.0).asin();
-        let fwd = forward_of(az, (el + lift).min(FOLLOW_MAX_ELEVATION));
+        // A view already steeper than the limit (a set shot from overhead) keeps its elevation.
+        let fwd = forward_of(az, (el + lift).min(FOLLOW_MAX_ELEVATION.max(el)));
         let eye = pivot - fwd * r;
         Pose {
             eye,
@@ -1701,6 +1714,22 @@ mod tests {
         }
         assert!(entered, "the marble never reached the zone");
         assert_eq!(d.diag.blends, 0);
+    }
+
+    /// Rising to see past track never lowers a view already steeper than the follow limit.
+    #[test]
+    fn a_rise_never_lowers_a_steep_view() {
+        let forward = forward_of(0.3, 1.4);
+        let p = Pose {
+            eye: -forward * 0.3,
+            forward,
+            fov: 0.6,
+            focus: 0.3,
+        };
+        for lift in FRAME_LIFTS {
+            let r = Director::rise(p, Vec3::ZERO, lift);
+            assert!(r.forward.y <= p.forward.y + 1e-5, "lift {lift}: {r:?}");
+        }
     }
 
     #[test]

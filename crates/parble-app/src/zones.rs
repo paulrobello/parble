@@ -46,6 +46,7 @@ pub fn rule(r: &ShotRule) -> Rule {
             back: m(back_um),
             up: m(up_um),
             ahead: m(ahead_um),
+            azimuth: None,
         },
         ShotRule::Frame {
             target,
@@ -339,6 +340,79 @@ pub fn publish_zones(
 mod tests {
     use super::*;
     use parble_render::director::{Director, Frame, MarbleIn};
+
+    /// The P0 tray's walls as solids: they stand higher than the lane is wide, so only a view along the
+    /// lane, or a steep one, sees the marble between them. The side walls follow the ramp in steps.
+    fn tray_solids() -> Vec<Solid> {
+        use parble_sim::scene;
+        const THICK_M: f32 = 0.002;
+        let (h, run, len) = (
+            scene::ramp_height_m(),
+            scene::ramp_run_m(),
+            scene::tray_length_m(),
+        );
+        let (half_w, wall) = (scene::tray_width_m() / 2.0, scene::wall_height_m());
+        let floor = |x: f32| h * (1.0 - x / run).max(0.0);
+        let side = half_w + THICK_M;
+        let mut solids = Vec::new();
+        let step = scene::cell_m() / 4.0;
+        for i in 0..(len / step).round() as usize {
+            let (x0, x1) = (i as f32 * step, (i + 1) as f32 * step);
+            for z in [-side, half_w] {
+                solids.push(Solid {
+                    min: Vec3::new(x0, floor(x1), z),
+                    max: Vec3::new(x1, floor(x0) + wall, z + THICK_M),
+                });
+            }
+        }
+        for (x, y) in [(-THICK_M, h), (len, 0.0)] {
+            solids.push(Solid {
+                min: Vec3::new(x, y, -side),
+                max: Vec3::new(x + THICK_M, y + wall, side),
+            });
+        }
+        solids
+    }
+
+    /// The ramp scene end to end with its own cues: the follow shot sees the marble between the
+    /// tray's walls, which hide it from any view across the lane.
+    #[test]
+    fn the_ramp_camera_sees_the_marble_between_the_tray_walls() {
+        let cues = parble_render::camera::Cues::ramp();
+        let solids = tray_solids();
+        let mut sim = parble_sim::Sim::ramp_scene();
+        let mut d = Director::default();
+        let (mut shown, mut clear) = (0, 0);
+        for _ in 0..600 {
+            sim.tick(4);
+            let marbles: Vec<MarbleIn> = sim
+                .marbles()
+                .iter()
+                .map(|s| MarbleIn {
+                    p: Vec3::from_array(s.position),
+                    v: Vec3::from_array(s.linvel),
+                })
+                .collect();
+            let f = Frame {
+                marbles: &marbles,
+                dt: 1.0 / 60.0,
+                aspect: 16.0 / 9.0,
+                run: 0,
+                hidden: &[],
+                solids: &[],
+            };
+            let cue = cues.at(sim.tick_count()).map(|(i, s)| (i, s.rule()));
+            let pose = d.update(&f, cue, &[]).unwrap();
+            shown += 1;
+            clear += u32::from(parble_render::director::line_of_sight(
+                pose.eye,
+                marbles[0].p,
+                &solids,
+            ));
+        }
+        let share = clear as f32 / shown as f32;
+        assert!(share > 0.9, "the marble was in sight {share} of the run");
+    }
 
     /// The all-pieces hints: three redirects and the tower socket frame their axis, the
     /// checkpoint gives a beat, and the demo zone comes first.

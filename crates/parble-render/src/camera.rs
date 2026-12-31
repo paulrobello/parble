@@ -46,6 +46,9 @@ pub const TRAIL_FRAMES: usize = 8;
 pub enum Shot {
     /// Low, close tracking shot behind the marble.
     Follow,
+    /// The follow shot held to the ramp tray's lane (+X) and steeper: the tray's 60 mm walls hide a
+    /// marble in the 28 mm lane from any other bearing.
+    FollowLane,
     /// Fixed camera; the marble crosses the frame.
     Fixed { eye: [f32; 3], look: [f32; 3] },
     /// Fixed set shot (the playroom views): the DoF focus stays on the set at `focus_m` instead of
@@ -61,7 +64,7 @@ pub enum Shot {
 impl Shot {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Follow => "follow",
+            Self::Follow | Self::FollowLane => "follow",
             Self::Fixed { .. } => "fixed",
             Self::Set { .. } => "set",
         }
@@ -71,6 +74,12 @@ impl Shot {
     pub fn rule(&self) -> Rule {
         match *self {
             Self::Follow => Rule::FOLLOW,
+            Self::FollowLane => Rule::Follow {
+                back: 0.23,
+                up: 0.33,
+                ahead: director::FOLLOW_AHEAD_M,
+                azimuth: Some(-std::f32::consts::FRAC_PI_2),
+            },
             Self::Fixed { eye, look } => Rule::Fixed {
                 eye,
                 look,
@@ -121,7 +130,7 @@ impl Cues {
     pub fn ramp() -> Self {
         let len = scene::tray_length_m();
         Self(vec![
-            (0, Shot::Follow),
+            (0, Shot::FollowLane),
             (
                 RAMP_TRACKSIDE_TICK,
                 Shot::Fixed {
@@ -130,7 +139,7 @@ impl Cues {
                     look: [len * 0.81, 0.0, 0.0],
                 },
             ),
-            (RAMP_TRACKSIDE_TICK + 120, Shot::Follow),
+            (RAMP_TRACKSIDE_TICK + 120, Shot::FollowLane),
         ])
     }
 
@@ -1199,7 +1208,7 @@ mod tests {
     #[test]
     fn cues_pick_the_latest_started_shot() {
         let c = Cues::ramp();
-        assert_eq!(c.at(0).unwrap().1, Shot::Follow);
+        assert_eq!(c.at(0).unwrap().1, Shot::FollowLane);
         assert_eq!(c.at(RAMP_TRACKSIDE_TICK).unwrap().0, 1);
         assert_eq!(c.at(RAMP_TRACKSIDE_TICK - 1).unwrap().0, 0);
         assert_eq!(c.at(10_000).unwrap().0, 2);
