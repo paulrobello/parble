@@ -43,6 +43,7 @@
 //! [`EXIT_MARGIN_M`] past its boundary, and active [`Zone::hold_s`] longer, unless the marble has
 //! sat past [`HOLD_FRAME_NDC`] of the frame for [`HOLD_EXIT_S`]. The active zone with
 //! the highest priority (ties to the earlier zone) wins; with none, the scenario's cue plays. A
+//! [`Rule::Fixed`] cue (an overview, a set shot) always plays: zones only take over a moving one. A
 //! piece hint (priority [`HINT_PRIORITY`] or below) only takes the shot while the marble is inside
 //! it and [`MIN_SHOT_S`] after the last shot change, so a busy run never chains cut into cut. The
 //! zones read the marble positions the app already copies out of the sim, so they cannot reach the
@@ -1214,9 +1215,12 @@ impl Director {
                 }
             }
         }
+        // A fixed cue is a set shot over its scene: zones never take it over.
+        let set_shot = matches!(cue, Some((_, Rule::Fixed { .. })));
         let active = zones
             .iter()
             .enumerate()
+            .filter(|_| !set_shot)
             .filter(|(i, z)| {
                 let current = self.key == Some(Key::Zone(*i));
                 self.since[*i] <= z.hold_s.max(MIN_BLEND_S)
@@ -1672,6 +1676,31 @@ mod tests {
             // The axis is centred.
             assert!(ndc(Vec3::new(1.0, 0.15, 0.0)).1.x.abs() < 0.05);
         }
+    }
+
+    /// A set shot (`--camera overview`) holds still while the marble runs through a zone.
+    #[test]
+    fn a_zone_never_takes_over_a_fixed_cue() {
+        let zones = [axis_zone()];
+        let set = fixed([1.0, 1.0, 2.0], [1.0, 0.0, 0.0]);
+        let mut d = Director::default();
+        let mut first = None;
+        let mut entered = false;
+        for k in 0..240 {
+            let m = [MarbleIn {
+                p: Vec3::new(k as f32 * 0.5 * DT, 0.1, 0.0),
+                v: Vec3::new(0.5, 0.0, 0.0),
+            }];
+            let p = d.update(&frame(&m, 0), Some((0, set)), &zones).unwrap();
+            assert_eq!(
+                p,
+                *first.get_or_insert(p),
+                "the set shot moved at frame {k}"
+            );
+            entered |= !d.diag.inside.is_empty();
+        }
+        assert!(entered, "the marble never reached the zone");
+        assert_eq!(d.diag.blends, 0);
     }
 
     #[test]
