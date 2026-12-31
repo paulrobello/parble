@@ -1,4 +1,4 @@
-# Trunk 0.21.14 (plans/phase-0-foundations.md), installed by scripts/web/fetch-trunk.sh into
+# Trunk 0.22.3 (plans/phase-0-foundations.md), installed by scripts/web/fetch-trunk.sh into
 # target/tools; the Makefile's web targets call that binary, not whatever trunk is on PATH.
 [build]
 target = "index.html"

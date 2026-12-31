@@ -115,10 +115,10 @@ pre-commit:
 pre-commit-update:
 	pre-commit autoupdate
 
-# Web shell (P0-T5). Trunk is pinned to 0.21.14 in target/tools (scripts/web/fetch-trunk.sh); a trunk
+# Web shell (P0-T5). Trunk is pinned to 0.22.3 in target/tools (scripts/web/fetch-trunk.sh); a trunk
 # on PATH is never used. Override the port for a second server: make dev DEV_PORT=5313.
 .PHONY: fetch-trunk web-test web-smoke
-TRUNK_VERSION := 0.21.14
+TRUNK_VERSION := 0.22.3
 TRUNK := target/tools/trunk-$(TRUNK_VERSION)/trunk
 
 $(TRUNK):

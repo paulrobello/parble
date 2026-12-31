@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Installs the pinned Trunk 0.21.14 (plans/phase-0-foundations.md, hex-world CI) into
-# target/tools/trunk-0.21.14/trunk (gitignored) and prints its version. The release tarball's sha256
-# is pinned per host; the Linux x86_64 pin matches hex-world's CI. A trunk on PATH (0.22.x on the dev
-# box) is never used by the Makefile, so local builds and CI build with the same bundler.
+# Installs the pinned Trunk 0.22.3 (plans/phase-0-foundations.md) into
+# target/tools/trunk-0.22.3/trunk (gitignored) and prints its version. The release tarball's sha256
+# is pinned per host. A trunk on PATH is never used by the Makefile, so local builds and CI build with the same bundler.
 set -euo pipefail
-version=0.21.14
+version=0.22.3
 case "$(uname -s) $(uname -m)" in
-  "Darwin arm64") triple=aarch64-apple-darwin; sha=764e299dd50d89442a4e96a236349f57961984b701e74d3dbdb39cd1c9f5101e ;;
-  "Linux x86_64") triple=x86_64-unknown-linux-gnu; sha=f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b ;;
+  "Darwin arm64") triple=aarch64-apple-darwin; sha=776623d7dc86ee370eac8314d5ff1a09a63386cedd19005f768be20df34330b6 ;;
+  "Linux x86_64") triple=x86_64-unknown-linux-gnu; sha=755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797 ;;
   *) echo "fetch-trunk: no pinned Trunk $version build for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 root="$(cd "$(dirname "$0")/../.." && pwd)"

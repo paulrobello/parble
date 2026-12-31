@@ -9,11 +9,11 @@ PRD: `PRD.md` §6 P0. Phase goal: the workspace, both gates, a kit contract ever
 | Rust toolchain | stable channel, targets `wasm32-unknown-unknown`, components `rustfmt`, `clippy` | hex-world `rust-toolchain.toml` |
 | `bevy` | `=0.20.1`, `default-features = false` | hex-world; crates.io latest 2026-10-28 |
 | `rapier3d` | `0.36.1`, features `dim3`, `f32`, `enhanced-determinism`. No `parallel`, no `simd-*`. | crates.io 2026-10-10 |
-| `libm` 0.2.16, `rand_chacha` 0.10.0, `serde` 1.0.229, `serde_json` 1.0.154, `wasm-bindgen` 0.2.130, `proptest` 1.12.0 (dev) | as listed | crates.io 2026-11-07 |
-| `meshoptimizer-rs` | `=0.2.1` (proven in hex-world; 0.2.19 is latest, upgrade only with a decode test) | hex-world `hex-assets` |
-| Trunk | 0.21.14 | hex-world CI |
+| `libm` 0.2.16, `rand_chacha` 0.10.1, `serde` 1.0.230, `serde_json` 1.0.158, `wasm-bindgen` 0.2.132, `js-sys` 0.3.109, `proptest` 1.12.0 (dev) | as listed | crates.io 2026-12-30 |
+| `meshoptimizer-rs` | `=0.2.21` (upgrade only with a decode test: every kit GLB must decode to the same bytes, checked 0.2.1 → 0.2.21 on 2026-12-30) | crates.io |
+| Trunk | 0.22.3 | trunk-rs/trunk releases 2026-12-21 |
 | Node | ≥ 22.18 (CI: 24) | hex-world |
-| `@biomejs/biome` 2.6.6, `typescript` 7.0.2, `vite` 8.3.6, `vitest` 5.1.0 (web/ui, P0-T7), `@playwright/test` 1.64.1 | as listed; biome and vite bumped from the-cube's 2.5.15 / 8.3.5 to npm latest 2026-11-07 | the-cube `package.json`, npm |
+| `@biomejs/biome` 2.6.12, `typescript` 7.1.2, `vite` 8.4.6, `vitest` 5.1.2 (web/ui, P0-T7), `@playwright/test` 1.66.1 | as listed | npm 2026-12-30 |
 | gitleaks / pre-commit-hooks | exact `rev` pins | `~/.claude/guides/git-ci.md` |
 
 Ports: 5310 Trunk dev server, 5311 static preview for Playwright (reserved in `~/.claude/used_ports.md`).

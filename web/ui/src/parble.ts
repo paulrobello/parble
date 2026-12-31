@@ -15,10 +15,7 @@ const PIECE_ID = /^(blk|rail|mech|terr|music|deco)_[a-z0-9]+(_[a-z0-9]+)*$/;
 
 export type MarbleSize = "mini" | "standard" | "shooter";
 export type ReleaseMode =
-  | { mode: "sequential" }
-  | { mode: "one" }
-  | { mode: "all" }
-  | { mode: "interval"; ticks: number };
+  { mode: "sequential" } | { mode: "one" } | { mode: "all" } | { mode: "interval"; ticks: number };
 export type IntMap = Record<string, number>;
 
 export interface Placement {
@@ -64,9 +61,7 @@ export type ZoneVolume =
   | { shape: "box"; min_um: Vec3i; max_um: Vec3i }
   | { shape: "cylinder"; base_um: Vec3i; height_um: number; radius_um: number };
 export type ShotTarget =
-  | { kind: "marble" }
-  | { kind: "point"; at_um: Vec3i }
-  | { kind: "axis"; base_um: Vec3i; height_um: number };
+  { kind: "marble" } | { kind: "point"; at_um: Vec3i } | { kind: "axis"; base_um: Vec3i; height_um: number };
 export type FocusOn = "marble" | "target";
 export type ShotRule =
   | { rule: "follow"; back_um: number; up_um: number; ahead_um: number }

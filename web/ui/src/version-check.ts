@@ -35,16 +35,7 @@ export interface WatchDeps {
  *  fetch's result (the page's own id, a newer id reported now or already reported, a non-2xx status,
  *  a body without a hex id, or a failed request). */
 export type CheckOutcome =
-  | "no-build"
-  | "busy"
-  | "throttled"
-  | "offline"
-  | "same"
-  | "newer"
-  | "reported"
-  | "bad-status"
-  | "bad-body"
-  | "error";
+  "no-build" | "busy" | "throttled" | "offline" | "same" | "newer" | "reported" | "bad-status" | "bad-body" | "error";
 
 export class VersionWatch {
   private readonly deps: WatchDeps;

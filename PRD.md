@@ -66,7 +66,7 @@ The MVP is a sandbox ("build, release, watch"). The roadmap adds procedural gene
 | Concern | Choice |
 |---|---|
 | Language / engine | Rust stable, Bevy `=0.20.1` with default features off, wasm32-unknown-unknown |
-| Bundler | Trunk 0.21.14 |
+| Bundler | Trunk 0.22.3 |
 | Physics | `rapier3d` 0.36.1 used directly (not `bevy_rapier3d`), features `enhanced-determinism`, no `parallel` |
 | Math in the sim | `libm` for every trig/transcendental call in gameplay and sim code |
 | UI overlay | TypeScript in `web/ui` (Vite build, Biome lint, Vitest), talking to wasm through a typed bridge |

@@ -42,6 +42,7 @@ docs/superpowers/
 docs/playgrounds/
 
 # Language/build artifacts
+__pycache__/
 build/
 dist/
 coverage/
