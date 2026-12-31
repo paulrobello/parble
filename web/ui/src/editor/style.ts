@@ -235,10 +235,10 @@ body.parble-editor #parble-hud,body.parble-editor #parble-controls{display:none}
 #pe.faded #pe-tt{display:none}
 
 #pe.running .build kbd{display:none}
-@media (max-width:1279px){
+@media (max-width:1279px){#pe .hint{display:none}}
+@media (max-width:1599px){
   #pe .rc span{display:none}
   #pe .rc{min-width:34px}
-  #pe .hint{display:none}
   #pe .build kbd,#pe .run kbd{display:none}
   #pe .track{max-width:110px}
   #pe .sl>.sc{display:none}
@@ -247,6 +247,13 @@ body.parble-editor #parble-hud,body.parble-editor #parble-controls{display:none}
   #pe .sl .vw{margin-left:0;padding:6px 2px;gap:1px}
   #pe .sl span.v{min-width:0;padding:0 2px}
   #pe .sl button{padding:6px 3px}
+}
+@media (max-width:1199px){
+  #pe-top{padding:0 8px}
+  #pe-top .brand,#pe .grp.build .t>span{display:none}
+  #pe .grp.build .t{min-width:34px}
+  #pe .track{max-width:64px}
+  #pe .lib{font-size:0;gap:0}
 }
 @media (prefers-reduced-motion:reduce){
   #pe .travel,#pe .inlay,#pe .hair,#pe .build,body.parble-editor #parble-mixer{transition:none}

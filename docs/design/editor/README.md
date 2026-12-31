@@ -33,7 +33,7 @@ All chrome is inset 12 px from the canvas edges and sits on walnut at 90% opacit
 4. **Compass**, a 66 px dial above the drawer at the left. Its top is the view's heading. N (brass), E, S and W sit where those directions are, north being −Z and east +X, so the ports line and validation's west and east match the scene.
 5. **Sound** sits above the drawer at the right. It is the existing mixer, restyled into the walnut set.
 
-Below 1280 px wide, the run-control labels fold into icons with tooltips (key caps stay visible in the tooltips), and the hint column leaves the drawer. Desktop only, with no touch layout.
+Below 1600 px wide, the run-control labels fold into icons with tooltips (key caps stay visible in the tooltips). Below 1280 px the hint column leaves the drawer, and below 1200 px the tool labels and the brand go too, so the strip fits from 1024 px up. Desktop only, with no touch layout.
 
 ## Signature: the brass pin
 

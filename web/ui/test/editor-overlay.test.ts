@@ -865,10 +865,10 @@ describe("editor overlay", () => {
     expect(sent.length).toBe(n);
   });
 
-  it("below 1280 px the run controls show their label and key cap in an inlay tooltip", () => {
+  it("below 1600 px the run controls show their label and key cap in an inlay tooltip", () => {
     const mm = window.matchMedia;
     window.matchMedia = ((q: string) =>
-      ({ matches: q.includes("1279") }) as MediaQueryList) as typeof window.matchMedia;
+      ({ matches: q.includes("1599") }) as MediaQueryList) as typeof window.matchMedia;
     try {
       ui.update(diag());
       const pause = $('[data-k="pause"]');

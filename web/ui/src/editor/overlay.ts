@@ -92,7 +92,7 @@ export interface EditorDeps {
   forward?: () => readonly [number, number, number] | null;
 }
 
-/** Folded run controls (below 1280 px): the tooltip's label and key cap. */
+/** Folded run controls (below 1600 px): the tooltip's label and key cap. */
 const RUN_TIPS: Record<string, [string, string?]> = {
   one: ["Release one"],
   all: ["Release all"],
@@ -409,7 +409,7 @@ export function mountEditor(deps: EditorDeps): EditorOverlay {
   const nzSelBox = nzPath("nz sel");
   const nzSelArrow = nzPath("nza sel");
   nzLayer.append(nzBoxes, nzArrows, nzSelBox, nzSelArrow);
-  // Folded run controls (below 1280 px) show their label and key cap in this inlay tooltip.
+  // Folded run controls (below 1600 px) show their label and key cap in this inlay tooltip.
   const tt = h(doc, "div", { id: "pe-tt", class: "inlay", role: "tooltip" });
   // The compass: the dial's top is the way the camera looks; N, E, S, W sit where those world
   // directions are (east +x, north −z, the words the validation list and the ports line use).
@@ -449,7 +449,7 @@ export function mountEditor(deps: EditorDeps): EditorOverlay {
   root.append(nzLayer, ghost, top, side, tray, tip, marq, mlabel, cap, ...hairs, sheet, tt, compass);
   doc.body.append(root);
 
-  const narrow = (): boolean => win.matchMedia?.("(max-width: 1279px)").matches ?? false;
+  const narrow = (): boolean => win.matchMedia?.("(max-width: 1599px)").matches ?? false;
   const showTip = (b: HTMLElement): void => {
     const t = RUN_TIPS[b.dataset.k ?? ""];
     if (!t || !narrow()) return;

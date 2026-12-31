@@ -327,7 +327,7 @@ test("drag-to-lay: press a drawer tile, drag over the board, release, and undo t
   expect(s.pieces).toBe(laid);
   await page.waitForFunction(() => window.__parble.editor.lastEdit?.op === "lay");
   expect(s.pieceCounts.blk_straight_l3).toBe(laid);
-  await expect(page.locator('[data-ct="blk_straight_l3"]')).toHaveText(`×${laid}`);
+  await expect(page.locator('[data-ct*="blk_straight_l3"]')).toHaveText(`×${laid}`);
   await edit(page, { op: "boxSelect", a: cells[0], b: cells.at(-1) });
   expect((await state(page)).selection).toBe(cells.length);
   await edit(page, { op: "clearSelection" });
@@ -520,6 +520,24 @@ test("nudge zones: add, size, aim, move, switch mode, undo and redo from the pan
   await expect(nz.locator('[data-k="nzh"]')).toHaveText("none");
   await page.locator('#pe-top [data-k="undo"]').click();
   await wait(() => window.__parble.editor.nudges.count === 1);
+  expect(errors).toEqual([]);
+});
+
+test("the strip fits and Run stays on screen from 1024 to 1920 px wide", async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors = [];
+  await openEditor(page, errors);
+  for (const width of [1024, 1100, 1199, 1200, 1280, 1366, 1440, 1599, 1600, 1920]) {
+    await page.setViewportSize({ width, height: 800 });
+    const m = await page.evaluate(() => {
+      const t = document.querySelector("#pe-top");
+      const run = t.querySelector('[data-k="run"]').getBoundingClientRect();
+      return { scroll: t.scrollWidth, client: t.clientWidth, right: t.getBoundingClientRect().right, runRight: run.right };
+    });
+    expect(m.scroll, `strip content at ${width} px`).toBeLessThanOrEqual(m.client);
+    expect(m.right, `strip edge at ${width} px`).toBeLessThanOrEqual(width);
+    expect(m.runRight, `Run at ${width} px`).toBeLessThanOrEqual(width);
+  }
   expect(errors).toEqual([]);
 });
 
